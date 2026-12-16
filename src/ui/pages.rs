@@ -4820,9 +4820,13 @@ fn network(app: &mut App, ui: &mut Ui) {
     });
     divider(ui);
     let same = |a: &Setting, b: &Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
+    #[cfg(windows)]
+    let importing = app.proxy_import.is_some();
+    #[cfg(not(windows))]
+    let importing = false;
     let mut pick = None;
     setting_row(ui, tr!("settings-proxy"), Some(tr!("settings-proxy-desc")), |ui| {
-        let btn = dropdown_button(ui, app.proxy_mode.label(), 220.0, tr!("settings-proxy"));
+        let btn = ui.add_enabled_ui(!importing, |ui| dropdown_button(ui, app.proxy_mode.label(), 220.0, tr!("settings-proxy"))).inner;
         widgets::menu_popup(&btn).show(|ui| {
             widgets::menu_body(ui, 220.0);
             let modes = [
@@ -4833,7 +4837,7 @@ fn network(app: &mut App, ui: &mut Ui) {
                 Setting::WireGuard(None),
             ];
             for s in modes {
-                if option_row(ui, s.label(), same(&s, &app.proxy_mode)).clicked() {
+                if !importing && option_row(ui, s.label(), same(&s, &app.proxy_mode)).clicked() {
                     pick = Some(s);
                     ui.close();
                 }
@@ -4905,11 +4909,24 @@ fn network(app: &mut App, ui: &mut Ui) {
             divider(ui);
             let desc = match &app.proxy_saved {
                 Setting::WireGuard(Some(p)) => tr!("settings-wireguard-summary", endpoint = &p.endpoint, count = p.addresses as u64),
+                #[cfg(windows)]
+                Setting::WireGuard(None) => crate::proxy::wireguard_summary()
+                    .map(|s| tr!("settings-wireguard-summary", endpoint = &s.endpoint, count = s.addresses.len() as u64))
+                    .unwrap_or_else(|| match proxy::wireguard_status() {
+                        Some(crate::wireguard::Status::Starting) => tr!("settings-wireguard-starting").to_owned(),
+                        Some(status) if status != crate::wireguard::Status::MissingProfile => status.error().unwrap_or_default().to_owned(),
+                        _ => tr!("settings-wireguard-no-profile").to_owned(),
+                    }),
                 _ => tr!("settings-wireguard-no-profile").to_owned(),
             };
             let mut picked = false;
             setting_row(ui, tr!("settings-wireguard-profile"), Some(&desc), |ui| {
-                picked = pill(ui, tr!("settings-wireguard-pick"), None, false).clicked();
+                if importing {
+                    widgets::loader(ui);
+                    ui.label(tr!("settings-wireguard-inspecting"));
+                } else {
+                    picked = pill(ui, tr!("settings-wireguard-pick"), None, false).clicked();
+                }
             });
             if picked
                 && let Some(path) = super::picking(|| rfd::FileDialog::new()
@@ -4919,6 +4936,9 @@ fn network(app: &mut App, ui: &mut Ui) {
             {
                 app.proxy_error = None;
                 *app.proxy_test.lock().unwrap() = None;
+                #[cfg(windows)]
+                app.import_wireguard(path);
+                #[cfg(target_os = "macos")]
                 match crate::wireguard::Profile::read(&path).and_then(|p| {
                     let s = Setting::WireGuard(Some(p));
                     proxy::save(app.backend.data_dir(), &s)?;
@@ -4940,8 +4960,8 @@ fn network(app: &mut App, ui: &mut Ui) {
         Setting::Off => {}
     }
     #[cfg(windows)]
-    if proxy::wireguard_unavailable() {
-        ui.label(RichText::new(tr!("settings-wireguard-unavailable")).font(theme::regular(12.5)).color(theme::RED));
+    if let Some(error) = proxy::wireguard_status().and_then(crate::wireguard::Status::error) {
+        ui.label(RichText::new(error).font(theme::regular(12.5)).color(theme::RED));
         ui.add_space(8.0);
     }
     if let Some(e) = &app.proxy_error {
@@ -4958,7 +4978,7 @@ fn network(app: &mut App, ui: &mut Ui) {
     setting_row(ui, tr!("settings-test-connection"), Some(&desc), |ui| {
         if matches!(result, Some(None)) {
             widgets::loader(ui);
-        } else if pill(ui, tr!("settings-test"), None, false).clicked() {
+        } else if pill(ui, tr!("settings-test"), None, false).clicked() && !importing {
             let s = match &app.proxy_mode {
                 Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
                 Setting::WireGuard(_) => match &app.proxy_saved {

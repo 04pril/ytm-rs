@@ -357,9 +357,8 @@ mod win {
     }
 
     /// Serve the pipe on a background thread: each code received is queued and
-    /// `wake` called. Only the first instance gets the pipe; any later one (a plain
-    /// second launch) does nothing here.
-    pub fn listen(wake: impl Fn() + Send + 'static) {
+    /// `wake` called. Only the first instance gets the pipe.
+    pub fn listen(wake: impl Fn() + Send + 'static) -> bool {
         let name = pipe_name();
         let handle = unsafe {
             CreateNamedPipeW(
@@ -376,13 +375,15 @@ mod win {
         if handle.is_invalid() {
             // ERROR_ACCESS_DENIED here means another instance already serves it.
             log::info!("jam link pipe not served by this instance: {}", windows::core::Error::from_thread());
-            return;
+            return false;
         }
         let pipe = Pipe(handle);
         let spawned = std::thread::Builder::new().name("deeplink".into()).spawn(move || serve(pipe, wake));
         if let Err(e) = spawned {
             log::warn!("jam link listener: {e}");
+            return false;
         }
+        true
     }
 
     fn serve(pipe: Pipe, wake: impl Fn()) {

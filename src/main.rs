@@ -88,6 +88,14 @@ use crossbeam_channel::unbounded;
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
 pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
+static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
+
+pub(crate) fn wake_ui() {
+    if let Some(ctx) = UI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
 fn main() -> eframe::Result {
     // glibc gives each thread that allocates its own heap (up to 8 per core), and what a
     // song frees in one isn't reused by the next song's threads: on Linux the app grew a
@@ -137,13 +145,26 @@ fn main() -> eframe::Result {
     // A link (a jam's, or a song, album, artist or playlist on YouTube Music or YouTube):
     // hand it to the running instance if there is one, else open it once this one is up.
     // Before `init_logging`, which would truncate the running instance's log file.
-    if let Some((link, msg)) = deeplink::from_args() {
-        if deeplink::forward_to_running(&msg) {
+    let launch_link = deeplink::from_args();
+    if let Some((_, msg)) = &launch_link {
+        if deeplink::forward_to_running(msg) {
             return Ok(());
         }
-        deeplink::push(link);
     } else if deeplink::forward_show() {
         return Ok(());
+    }
+    #[cfg(windows)]
+    if !deeplink::listen(wake_ui) {
+        // Another launch may have claimed the pipe after the first handoff attempt.
+        if let Some((_, msg)) = launch_link {
+            deeplink::forward_to_running(&msg);
+        } else {
+            deeplink::forward_show();
+        }
+        return Ok(());
+    }
+    if let Some((link, _)) = launch_link {
+        deeplink::push(link);
     }
     init_logging();
     settle_window_system();
@@ -228,8 +249,6 @@ fn main() -> eframe::Result {
             // Set the locale before any background work can format its first message.
             i18n::init(language.as_deref());
             let proxy_error = invalid_proxy.then(|| tr!("settings-proxy-invalid-marker"));
-            #[cfg(windows)]
-            let proxy_error = proxy_error.or_else(|| proxy::wireguard_unavailable().then(|| tr!("settings-wireguard-unavailable")));
             if let Some(error) = proxy_error
                 && should_show_startup_dialog(background, has_display())
             {
@@ -246,15 +265,11 @@ fn main() -> eframe::Result {
             theme::warm_fonts(&ctx);
 
             // Background threads wake the UI through this; set once the context exists.
-            static CTX: OnceLock<egui::Context> = OnceLock::new();
-            let _ = CTX.set(ctx.clone());
-            let wake = || {
-                if let Some(c) = CTX.get() {
-                    c.request_repaint();
-                }
-            };
+            let _ = UI_CTX.set(ctx.clone());
+            let wake = wake_ui;
 
             // Links from later launches arrive over a pipe (first instance only).
+            #[cfg(not(windows))]
             deeplink::listen(wake);
             // Before the first frame, which then draws in the desktop's light or dark style.
             #[cfg(target_os = "linux")]

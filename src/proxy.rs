@@ -60,6 +60,8 @@ const WIREGUARD_VAULT: &str = "wireguard";
 
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
 static TUNNEL: OnceLock<url::Url> = OnceLock::new();
+#[cfg(windows)]
+static WINDOWS_TUNNEL: OnceLock<Result<crate::wireguard::Tunnel, crate::wireguard::Status>> = OnceLock::new();
 
 /// Port zero is not a valid TCP destination, even when other local proxies are running.
 fn blocked_proxy() -> url::Url {
@@ -73,13 +75,43 @@ pub fn init(data_dir: &Path) -> bool {
         #[cfg(not(any(windows, target_os = "macos")))]
         Ok(None)
     });
-    let invalid = saved.is_err();
-    let s = saved.unwrap_or(Setting::WireGuard(None));
-    if matches!(s, Setting::WireGuard(_)) {
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Setting::WireGuard(Some(profile)) = &s
-            && let Some(proxy) = profile.start()
-        {
+    let s = match saved {
+        Err(_) => {
+            let _ = ACTIVE.set(Setting::WireGuard(None));
+            return true;
+        }
+        Ok(Saved::WireGuard(profile)) => start_wireguard(profile),
+        Ok(Saved::Other(s)) => s,
+    };
+    if !matches!(s, Setting::WireGuard(_)) && let Some(p) = s.resolve() {
+        // The language isn't picked yet; looking up the label would pick English.
+        let mode = if matches!(s, Setting::Custom(_)) { "custom" } else { "system" };
+        log::info!("proxy: {mode} ({})", redact(&p));
+    }
+    let _ = ACTIVE.set(s);
+    false
+}
+
+fn start_wireguard(profile: anyhow::Result<Option<Vec<u8>>>) -> Setting {
+    #[cfg(windows)]
+    {
+        use crate::wireguard::Tunnel;
+        let tunnel = saved_wireguard_profile(profile).and_then(|bytes| Tunnel::start(bytes, crate::wake_ui));
+        if let Ok(tunnel) = &tunnel {
+            let _ = TUNNEL.set(tunnel.url.clone());
+        }
+        let _ = WINDOWS_TUNNEL.set(tunnel);
+        Setting::WireGuard(None)
+    }
+    #[cfg(not(windows))]
+    {
+        let profile = profile.ok().flatten();
+        #[cfg(target_os = "macos")]
+        let profile = profile.and_then(crate::wireguard::Profile::parse);
+        #[cfg(not(target_os = "macos"))]
+        let profile = profile.and(None);
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = profile.as_ref().and_then(crate::wireguard::Profile::start) {
             let _ = TUNNEL.set(proxy);
         }
         if TUNNEL.get().is_some() {
@@ -87,42 +119,48 @@ pub fn init(data_dir: &Path) -> bool {
         } else {
             log::warn!("proxy: WireGuard engine unavailable; connections are blocked");
         }
-        let _ = ACTIVE.set(s);
-        return invalid;
+        Setting::WireGuard(profile)
     }
-    if let Some(p) = s.resolve() {
-        // The language isn't picked yet; looking up the label would pick English.
-        let mode = if matches!(s, Setting::Custom(_)) { "custom" } else { "system" };
-        log::info!("proxy: {mode} ({})", redact(&p));
-    }
-    let _ = ACTIVE.set(s);
-    invalid
+}
+
+#[cfg(windows)]
+fn saved_wireguard_profile(profile: anyhow::Result<Option<Vec<u8>>>) -> Result<Vec<u8>, crate::wireguard::Status> {
+    use crate::wireguard::Status;
+    profile.map_err(|_| Status::CredentialStore)?.ok_or(Status::MissingProfile)
 }
 
 pub fn init_child() {
-    let s = match std::env::var(CHILD_ENV) {
+    let (setting, tunnel, relay) = decode_child(std::env::var(CHILD_ENV));
+    if let Some(tunnel) = tunnel {
+        let _ = TUNNEL.set(tunnel);
+    }
+    if let Some(relay) = relay {
+        let _ = RELAY.set(relay);
+    }
+    let _ = ACTIVE.set(setting);
+}
+
+fn decode_child(value: Result<String, std::env::VarError>) -> (Setting, Option<url::Url>, Option<u16>) {
+    let s = match value {
         Ok(v) if v == "off" => Setting::Off,
         Ok(v) if v == "system" => Setting::System,
         Ok(v) if v == "wireguard" || v.starts_with("wireguard ") => {
             let (proxy, relay) = v.split_once(' ').map_or(("", ""), |(_, payload)| {
                 payload.split_once(' ').unwrap_or((payload, ""))
             });
-            if let Some(p) = parse(proxy).ok()
+            let relay = relay.parse::<std::num::NonZeroU16>().ok().map(std::num::NonZeroU16::get);
+            let tunnel = parse(proxy).ok()
                 .filter(|u| u.scheme() == "socks5h" && u.host_str() == Some("127.0.0.1")
                     && u.port().is_some_and(|port| port != 0) && !u.username().is_empty()
-                    && u.password().is_some_and(|password| !password.is_empty()))
-            {
-                let _ = TUNNEL.set(p);
-                if cfg!(windows) && let Ok(port) = relay.parse::<std::num::NonZeroU16>() {
-                    let _ = RELAY.set(port.get());
-                }
-            }
-            Setting::WireGuard(None)
+                    && u.password().is_some_and(|password| !password.is_empty())
+                    && (!cfg!(windows) || relay.is_some()));
+            let relay = tunnel.as_ref().and(relay);
+            return (Setting::WireGuard(None), tunnel, relay);
         }
         Ok(v) => Setting::Custom(v),
         Err(_) => Setting::WireGuard(None),
     };
-    let _ = ACTIVE.set(s);
+    (s, None, None)
 }
 
 /// The setting in effect for this run.
@@ -135,8 +173,28 @@ pub fn wireguard_active() -> bool {
 }
 
 #[cfg(windows)]
-pub fn wireguard_unavailable() -> bool {
-    wireguard_active() && TUNNEL.get().is_none()
+pub fn wireguard_status() -> Option<crate::wireguard::Status> {
+    WINDOWS_TUNNEL.get().map(|t| match t {
+        Ok(tunnel) => tunnel.status(),
+        Err(status) => *status,
+    })
+}
+
+#[cfg(windows)]
+pub fn wireguard_summary() -> Option<crate::wireguard::Summary> {
+    WINDOWS_TUNNEL.get()?.as_ref().ok()?.summary()
+}
+
+#[cfg(windows)]
+fn require_windows_tunnel() -> std::io::Result<()> {
+    use crate::wireguard::Status;
+    let message = match wireguard_status() {
+        Some(Status::Starting) => Some(crate::tr!("settings-wireguard-starting")),
+        Some(status) => status.error(),
+        None if TUNNEL.get().is_none() => Some(crate::tr!("settings-wireguard-unavailable")),
+        None => None,
+    };
+    message.map_or(Ok(()), |message| Err(std::io::Error::other(message)))
 }
 
 /// Whether requests go through a proxy this run: one set here, or the system's.
@@ -148,27 +206,29 @@ pub fn in_use() -> bool {
     }
 }
 
-fn load(data_dir: &Path, saved_profile: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> std::io::Result<Setting> {
+enum Saved {
+    Other(Setting),
+    WireGuard(anyhow::Result<Option<Vec<u8>>>),
+}
+
+fn load(data_dir: &Path, saved_profile: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> std::io::Result<Saved> {
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid proxy mode");
     let mode = match std::fs::read_to_string(data_dir.join("proxy")) {
         Ok(mode) => mode,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(saved_profile(), Ok(None)) => return Ok(Setting::System),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return match saved_profile() {
+            Ok(None) => Ok(Saved::Other(Setting::System)),
+            Err(_) if cfg!(windows) => Ok(Saved::Other(Setting::System)),
+            _ => Err(e),
+        },
         Err(e) => return Err(e),
     };
-    Ok(match mode.trim() {
+    Ok(Saved::Other(match mode.trim() {
         "system" => Setting::System,
         "off" => Setting::Off,
         "custom" => crate::vault::get(VAULT, data_dir).and_then(|b| String::from_utf8(b).ok()).map_or(Setting::System, Setting::Custom),
-        "wireguard" => {
-            let profile = saved_profile().ok().flatten();
-            #[cfg(any(windows, target_os = "macos"))]
-            let profile = profile.and_then(crate::wireguard::Profile::parse);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let profile = profile.and(None);
-            Setting::WireGuard(profile)
-        }
+        "wireguard" => return Ok(Saved::WireGuard(saved_profile())),
         _ => return Err(invalid()),
-    })
+    }))
 }
 
 pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
@@ -362,7 +422,11 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder 
 /// Hand the active setting to a child process (the sign-in windows). A proxy the
 /// webview can't use itself goes through the local relay instead.
 pub fn pass_to(cmd: &mut std::process::Command, profile_dir: &Path) -> std::io::Result<()> {
-    cmd.env(CHILD_ENV, child_setting(active(), RELAY.get().copied())?);
+    #[cfg(windows)]
+    if wireguard_active() {
+        require_windows_tunnel()?;
+    }
+    cmd.env(CHILD_ENV, child_setting(active(), TUNNEL.get(), RELAY.get().copied())?);
     if cfg!(windows) && wireguard_active() {
         // WebView2 appends override arguments after the builder's arguments.
         cmd.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-first-run")
@@ -372,15 +436,15 @@ pub fn pass_to(cmd: &mut std::process::Command, profile_dir: &Path) -> std::io::
     Ok(())
 }
 
-fn child_setting(setting: &Setting, relay: Option<u16>) -> std::io::Result<String> {
+fn child_setting(setting: &Setting, tunnel: Option<&url::Url>, relay: Option<u16>) -> std::io::Result<String> {
     Ok(match (setting, relay) {
         (Setting::Off, _) => "off".to_owned(),
         (Setting::WireGuard(_), relay) if cfg!(windows) => {
-            let p = TUNNEL.get().ok_or_else(|| std::io::Error::other(crate::tr!("settings-wireguard-unavailable")))?;
+            let p = tunnel.ok_or_else(|| std::io::Error::other(crate::tr!("settings-wireguard-unavailable")))?;
             let port = relay.ok_or_else(|| std::io::Error::other(crate::tr!("settings-proxy-webview-failed")))?;
             format!("wireguard {p} {port}")
         }
-        (Setting::WireGuard(_), _) => TUNNEL.get().map_or_else(|| "wireguard".to_owned(), |p| format!("wireguard {p}")),
+        (Setting::WireGuard(_), _) => tunnel.map_or_else(|| "wireguard".to_owned(), |p| format!("wireguard {p}")),
         (_, port) if relay_proxy(setting).is_some() => {
             let port = port.ok_or_else(|| std::io::Error::other(crate::tr!("settings-proxy-webview-failed")))?;
             format!("http://127.0.0.1:{port}")
@@ -501,7 +565,7 @@ pub fn webview<'a>(
     #[cfg(windows)]
     if wireguard_active() {
         use wry::WebViewBuilderExtWindows;
-        anyhow::ensure!(!wireguard_unavailable(), crate::tr!("settings-wireguard-unavailable"));
+        require_windows_tunnel()?;
         let port = RELAY.get().ok_or_else(|| anyhow::anyhow!(crate::tr!("settings-proxy-webview-failed")))?;
         let args = format!(
             "{} --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> \
@@ -810,6 +874,9 @@ fn windows_proxy() -> Option<(bool, String)> {
 pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
     if wireguard_active() || matches!(s, Setting::WireGuard(_)) {
         anyhow::ensure!(s == active(), crate::tr!("settings-wireguard-test-restart"));
+        #[cfg(windows)]
+        require_windows_tunnel()?;
+        #[cfg(not(windows))]
         anyhow::ensure!(TUNNEL.get().is_some(), crate::tr!("settings-wireguard-unavailable"));
     }
     if let Setting::Custom(u) = s {
@@ -869,9 +936,14 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(dir.clone());
-        assert_eq!(load(&dir, || Ok(None)).unwrap(), Setting::System);
+        assert!(matches!(load(&dir, || Ok(None)), Ok(Saved::Other(Setting::System))));
         assert!(load(&dir, || Ok(Some(Vec::new()))).is_err());
-        assert!(load(&dir, || anyhow::bail!("keychain inaccessible")).is_err());
+        let inaccessible = load(&dir, || anyhow::bail!("credential store inaccessible"));
+        if cfg!(windows) {
+            assert!(matches!(inaccessible, Ok(Saved::Other(Setting::System))));
+        } else {
+            assert!(inaccessible.is_err());
+        }
         let marker = dir.join("proxy");
         std::fs::create_dir(&marker).unwrap();
         assert!(load(&dir, || Ok(None)).is_err());
@@ -883,7 +955,7 @@ mod tests {
         write_mode(&dir, "wireguard").unwrap();
         let before = std::fs::File::open(&marker).unwrap();
         write_mode(&dir, "off").unwrap();
-        assert_eq!(load(&dir, || anyhow::bail!("must not need Keychain")).unwrap(), Setting::Off);
+        assert!(matches!(load(&dir, || anyhow::bail!("must not need Keychain")), Ok(Saved::Other(Setting::Off))));
         let old = std::io::read_to_string(before).unwrap();
         assert_eq!(old, "wireguard");
     }
@@ -909,9 +981,31 @@ mod tests {
     fn authenticated_custom_child_gets_only_the_relay() {
         for scheme in ["http", "https", "socks5h"] {
             let custom = Setting::Custom(format!("{scheme}://fixture:example@upstream.invalid:8100"));
-            assert_eq!(child_setting(&custom, Some(3100)).unwrap(), "http://127.0.0.1:3100");
-            assert!(child_setting(&custom, None).is_err());
+            assert_eq!(child_setting(&custom, None, Some(3100)).unwrap(), "http://127.0.0.1:3100");
+            assert!(child_setting(&custom, None, None).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wireguard_child_handoff_requires_the_authenticated_loopback_and_relay() {
+        let setting = Setting::WireGuard(None);
+        let upstream = url::Url::parse("socks5h://fixture:example@127.0.0.1:3100/").unwrap();
+        let handoff = child_setting(&setting, Some(&upstream), Some(3101)).unwrap();
+        assert_eq!(decode_child(Ok(handoff.clone())), (setting.clone(), Some(upstream), Some(3101)));
+        for broken in [handoff.replace(" 3101", ""), handoff.replace(" 3101", " 0"), handoff.replace("127.0.0.1", "192.0.2.1")] {
+            assert_eq!(decode_child(Ok(broken)), (setting.clone(), None, None));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn wireguard_distinguishes_missing_unreadable_and_invalid_profiles() {
+        use crate::wireguard::{Status, Tunnel};
+        assert_eq!(saved_wireguard_profile(Ok(None)), Err(Status::MissingProfile));
+        assert_eq!(saved_wireguard_profile(Err(anyhow::anyhow!("unavailable"))), Err(Status::CredentialStore));
+        let tunnel = Tunnel::start(b"[Interface]\n".to_vec(), || {}).unwrap();
+        tunnel.wait_for(Status::InvalidProfile).await;
     }
 
     #[tokio::test]
@@ -968,6 +1062,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Windows ytmuwg-testpeer executable"]
     async fn wireguard_windows_helper_routes_http_and_fails_closed() {
+        use crate::wireguard::{Status, Tunnel};
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Command, Stdio};
 
@@ -990,24 +1085,29 @@ mod tests {
             let _ = send.send(result);
         });
         let profile = receive.recv_timeout(CONNECT).expect("test peer did not reply")
-            .and_then(|text| crate::wireguard::Profile::parse(text.into_bytes()))
-            .expect("could not inspect the test peer profile");
+            .expect("test peer did not return a profile").into_bytes();
         let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).join("missing.exe");
-        assert!(profile.start_with(&absent).is_none());
+        let blocked = Tunnel::start_with(profile.clone(), absent, || {}).unwrap();
+        blocked.wait_for(Status::Unavailable).await;
+        drop(blocked);
         assert_wireguard_does_not_connect_directly().await;
 
-        struct StopEngine;
-        impl Drop for StopEngine {
-            fn drop(&mut self) {
-                crate::wireguard::stop();
-            }
-        }
-        let _stop_engine = StopEngine;
-        assert!(TUNNEL.set(profile.start().expect("Windows helper did not start")).is_ok());
-        let client = apply_with(reqwest::Client::builder(), &Setting::WireGuard(Some(profile)))
+        let tunnel = Tunnel::start(profile, || {}).unwrap();
+        tunnel.wait_for(Status::Ready).await;
+        assert!(TUNNEL.set(tunnel.url.clone()).is_ok());
+        let client = apply_with(reqwest::Client::builder(), &Setting::WireGuard(None))
             .timeout(CONNECT).build().unwrap();
-        let response = client.get("http://fixture.test/").send().await.unwrap().error_for_status().unwrap();
-        assert_eq!(response.text().await.unwrap(), "through-tunnel");
+        let through_tunnel = || async {
+            let response = client.get("http://fixture.test/").send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(response.text().await.unwrap(), "through-tunnel");
+        };
+        through_tunnel().await;
+        tunnel.assert_wrong_listener_gets_no_socks_data().await;
+        tunnel.kill_helper();
+        tunnel.wait_for(Status::Unavailable).await;
+        assert_wireguard_does_not_connect_directly().await;
+        tunnel.wait_for(Status::Ready).await;
+        through_tunnel().await;
     }
 
     #[cfg(target_os = "macos")]

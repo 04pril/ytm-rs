@@ -12,6 +12,7 @@ fn main() {
         macos_network();
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        windows_network();
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             // Export `RTSSHooksCompatibility` from the executable so RTSS can read it.
             println!("cargo:rustc-link-arg=/EXPORT:RTSSHooksCompatibility,DATA");
@@ -22,6 +23,39 @@ fn main() {
             .compile()
             .expect("failed to embed Windows icon");
     }
+}
+
+fn windows_network() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "amd64",
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "386",
+        _ => panic!("unsupported Windows architecture"),
+    };
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let helper = out.join("ytm-rs-wireguard.exe");
+    println!("cargo:rerun-if-changed=vendor/wireguard");
+    let status = Command::new("go")
+        .current_dir("vendor/wireguard")
+        .env("GOOS", "windows")
+        .env("GOARCH", arch)
+        .env("CGO_ENABLED", "0")
+        .env("GOWORK", "off")
+        .args(["build", "-mod=readonly", "-trimpath", "-o"])
+        .arg(&helper)
+        .arg(".")
+        .status()
+        .expect("Windows builds need Go on PATH to build the WireGuard helper");
+    assert!(status.success(), "could not build the Windows WireGuard helper: {status}");
+
+    let profile_dir = out.ancestors().find(|dir| dir.ends_with("build"))
+        .and_then(std::path::Path::parent).expect("Cargo target profile directory");
+    let sidecar = profile_dir.join(helper.file_name().unwrap());
+    std::fs::copy(&helper, &sidecar)
+        .expect("could not put the WireGuard helper next to the Windows app");
+    println!("cargo:rustc-env=YTM_BUILD_WIREGUARD_HELPER={}", sidecar.display());
 }
 
 fn macos_network() {

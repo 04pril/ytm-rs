@@ -36,9 +36,10 @@ type Engine struct {
 	pass  []byte
 	port  int
 
-	mu       sync.Mutex
-	listener net.Listener
-	clients  map[net.Conn]struct{}
+	mu           sync.Mutex
+	listener     net.Listener
+	wrapListener func(net.Listener) net.Listener
+	clients      map[net.Conn]struct{}
 
 	dialTimeout time.Duration
 	stopped     atomic.Bool
@@ -59,9 +60,10 @@ type Engine struct {
 type EngineOptions struct {
 	// Listener, when non-nil, is used as the local proxy socket. Otherwise the
 	// engine listens on 127.0.0.1:Port (Port 0 picks a free port).
-	Listener    net.Listener
-	Port        int
-	DialTimeout time.Duration
+	Listener     net.Listener
+	WrapListener func(net.Listener) net.Listener
+	Port         int
+	DialTimeout  time.Duration
 	// Resolve resolves a hostname Endpoint. It is the one lookup that cannot go
 	// through the tunnel, because it is needed to reach the tunnel.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -110,9 +112,12 @@ func StartEngine(p *Profile, user, pass string, opt EngineOptions) (*Engine, err
 			return nil, errListen
 		}
 	}
+	if opt.WrapListener != nil {
+		listener = opt.WrapListener(listener)
+	}
 	e := &Engine{
 		dev: dev, stack: stack, user: []byte(user), pass: []byte(pass),
-		listener: listener, clients: map[net.Conn]struct{}{},
+		listener: listener, wrapListener: opt.WrapListener, clients: map[net.Conn]struct{}{},
 		dialTimeout: opt.DialTimeout, started: time.Now(), endpointResolvedLocally: local,
 	}
 	if e.dialTimeout <= 0 {
@@ -225,6 +230,9 @@ func (e *Engine) relisten(old net.Listener) {
 		old.Close()
 		l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)))
 		if err == nil {
+			if e.wrapListener != nil {
+				l = e.wrapListener(l)
+			}
 			e.listener = l
 			e.relistens.Add(1)
 			e.mu.Unlock()

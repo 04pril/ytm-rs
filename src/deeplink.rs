@@ -119,6 +119,12 @@ pub fn forward_show() -> bool {
     forward_to_running(if crate::autostart::launched() { HERE_MSG } else { SHOW_MSG })
 }
 
+#[cfg(any(windows, test))]
+pub fn handoff_before_start(mut forward: impl FnMut() -> bool, listen: impl FnOnce() -> bool) -> bool {
+    // Another launch may have claimed the pipe after the first handoff attempt.
+    forward() || (!listen() && forward())
+}
+
 /// Per-user pipe name. A dev profile (`YTM_DATA_DIR`) gets its own, so test runs
 /// never talk to the installed copy.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -357,9 +363,8 @@ mod win {
     }
 
     /// Serve the pipe on a background thread: each code received is queued and
-    /// `wake` called. Only the first instance gets the pipe; any later one (a plain
-    /// second launch) does nothing here.
-    pub fn listen(wake: impl Fn() + Send + 'static) {
+    /// `wake` called. Only the first instance gets the pipe.
+    pub fn listen(wake: impl Fn() + Send + 'static) -> bool {
         let name = pipe_name();
         let handle = unsafe {
             CreateNamedPipeW(
@@ -374,15 +379,16 @@ mod win {
             )
         };
         if handle.is_invalid() {
-            // ERROR_ACCESS_DENIED here means another instance already serves it.
             log::info!("jam link pipe not served by this instance: {}", windows::core::Error::from_thread());
-            return;
+            return false;
         }
         let pipe = Pipe(handle);
         let spawned = std::thread::Builder::new().name("deeplink".into()).spawn(move || serve(pipe, wake));
         if let Err(e) = spawned {
             log::warn!("jam link listener: {e}");
+            return false;
         }
+        true
     }
 
     fn serve(pipe: Pipe, wake: impl Fn()) {
@@ -472,6 +478,20 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_pipe_claim_without_a_handoff_does_not_prevent_startup() {
+        assert!(!handoff_before_start(|| false, || false));
+    }
+
+    #[test]
+    fn a_launch_racing_the_pipe_claim_hands_off_to_the_winner() {
+        let serving = std::cell::Cell::new(false);
+        assert!(handoff_before_start(|| serving.get(), || {
+            serving.set(true);
+            false
+        }));
+    }
 
     #[test]
     fn app_protocol() {

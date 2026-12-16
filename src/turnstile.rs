@@ -58,7 +58,7 @@ document.addEventListener('DOMContentLoaded', function () {
 pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    crate::proxy::pass_to(&mut cmd)?;
+    crate::proxy::pass_to(&mut cmd, &profile_dir)?;
     crate::login::webkit_env(&mut cmd);
     // The player can use XWayland for window controls while verification uses native Wayland.
     #[cfg(target_os = "linux")]

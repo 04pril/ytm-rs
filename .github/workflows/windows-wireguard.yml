@@ -1,0 +1,33 @@
+name: Windows WireGuard portable
+
+on:
+  push:
+    branches: [windows-wireguard]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: vendor/wireguard/go.mod
+          cache-dependency-path: vendor/wireguard/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Stage portable files
+        run: |
+          New-Item -ItemType Directory portable | Out-Null
+          $bin = "target\x86_64-pc-windows-msvc\release"
+          Copy-Item "$bin\ytm-rs.exe", "$bin\ytm-rs-wireguard.exe", installer\portable.txt, README.md, LICENSE portable
+          Copy-Item vendor\wireguard\THIRD_PARTY_LICENSES.txt portable\WIREGUARD-LICENSES.txt
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ytm-rs-windows-x64-wireguard-portable
+          path: portable/
+          if-no-files-found: error

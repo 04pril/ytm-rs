@@ -204,13 +204,20 @@ cd ytm-rs
 <details open>
 <summary><b>Windows</b></summary>
 
-Install the MSVC C++ build tools, then:
+Install the MSVC C++ build tools and put [Go](https://go.dev/dl/) on `PATH` (see
+`vendor/wireguard/go.mod` for the version), then:
 
 ```powershell
 cargo build --release
 ```
 
-The app is at `target\release\ytm-rs.exe`.
+The app is at `target\release\ytm-rs.exe`. Keep `ytm-rs-wireguard.exe` beside it.
+
+To tunnel just ytm-rs, choose **WireGuard** under **Settings › Advanced › Network › Proxy**,
+pick a full-tunnel `.conf`, and restart. The profile is stored in Windows Credential Manager.
+If the tunnel cannot connect, ytm-rs won't connect directly. Only a hostname in the
+WireGuard peer's endpoint may use system DNS to bootstrap the tunnel; app lookups
+go through the tunnel. Network speaker discovery is disabled in this mode.
 
 </details>
 

@@ -1,13 +1,13 @@
-// ytmuwg-testpeer runs a throw-away WireGuard server for the macOS URLSession
-// harness (tests/wireguard). It writes a client profile with freshly generated
-// test keys, the fixture HTTPS certificate and a ready file to -out, then serves
-// hit counters as JSON on 127.0.0.1 until it is terminated.
+// ytmuwg-testpeer runs a throw-away WireGuard server. With -stdio it sends a
+// one-line JSON profile and waits for stdin to close. Otherwise it writes the
+// profile, fixture HTTPS certificate and ready file to -out and serves hit counts.
 package main
 
 import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -20,9 +20,10 @@ import (
 
 func main() {
 	out := flag.String("out", "", "output directory")
+	stdio := flag.Bool("stdio", false, "send profile on stdout and exit when stdin closes")
 	listen := flag.String("listen", "127.0.0.1", "UDP listen host written into the client profile")
 	flag.Parse()
-	if *out == "" {
+	if *out == "" && !*stdio {
 		fmt.Fprintln(os.Stderr, "-out is required")
 		os.Exit(2)
 	}
@@ -32,6 +33,12 @@ func main() {
 		os.Exit(1)
 	}
 	defer peer.Close()
+	if *stdio {
+		if json.NewEncoder(os.Stdout).Encode(peer.ClientConfig) == nil {
+			io.Copy(io.Discard, os.Stdin)
+		}
+		return
+	}
 	stats, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "stats:", err)

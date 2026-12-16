@@ -1118,6 +1118,10 @@ pub struct App {
     proxy_url: String,
     proxy_error: Option<String>,
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
+    #[cfg(windows)]
+    proxy_import: Option<tokio::sync::oneshot::Receiver<anyhow::Result<crate::proxy::Setting>>>,
+    #[cfg(windows)]
+    wireguard_alert: Option<crate::wireguard::Status>,
     /// Close and start again (the proxy changed).
     restart_app: bool,
     /// The media controls' cover as a local file (video id, `file://` path), fetched
@@ -1595,6 +1599,10 @@ impl App {
             },
             proxy_error: None,
             proxy_test: Default::default(),
+            #[cfg(windows)]
+            proxy_import: None,
+            #[cfg(windows)]
+            wireguard_alert: None,
             restart_app: false,
             media_cover: Default::default(),
             radio_pending: None,
@@ -2276,6 +2284,55 @@ impl App {
         self.toast = Some((msg, -1.0));
     }
 
+    #[cfg(windows)]
+    fn import_wireguard(&mut self, path: std::path::PathBuf) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.proxy_import = Some(receive);
+        let backend = self.backend.clone();
+        self.backend.spawn(async move {
+            let result = async {
+                let profile = crate::wireguard::Profile::read(path).await?;
+                let setting = crate::proxy::Setting::WireGuard(Some(profile));
+                crate::proxy::save(backend.data_dir(), &setting)?;
+                Ok(setting)
+            }.await;
+            let _ = send.send(result);
+            backend.wake();
+        });
+    }
+
+    #[cfg(windows)]
+    fn poll_wireguard(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        if let Some(import) = &mut self.proxy_import {
+            match import.try_recv() {
+                Ok(result) => {
+                    self.proxy_import = None;
+                    match result {
+                        Ok(setting) => {
+                            self.proxy_saved = setting.clone();
+                            self.proxy_mode = setting;
+                        }
+                        Err(e) => self.proxy_error = Some(format!("{e:#}")),
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Closed) => {
+                    self.proxy_import = None;
+                    self.proxy_error = Some(tr!("settings-wireguard-inspect-unavailable").to_owned());
+                }
+            }
+        }
+        let status = crate::proxy::wireguard_status();
+        if status != self.wireguard_alert {
+            self.wireguard_alert = status;
+            if let Some(message) = status.and_then(crate::wireguard::Status::error) {
+                self.toast(message);
+            }
+        }
+    }
+
     /// A toast with an Open folder button that opens `dir`.
     fn toast_folder(&mut self, msg: impl Into<String>, dir: std::path::PathBuf) {
         let msg = msg.into();
@@ -2484,6 +2541,8 @@ impl eframe::App for App {
         }
         self.sync_look();
         self.pump(ctx, now);
+        #[cfg(windows)]
+        self.poll_wireguard();
         self.sync_sleep();
         self.sync_staged();
         // A sorted playlist that loads again in a while, for its new order.

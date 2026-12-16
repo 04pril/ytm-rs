@@ -18,6 +18,7 @@ app="$out/ytm-rs.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/ytm-rs"
+cp "$here/../vendor/wireguard/THIRD_PARTY_LICENSES.txt" "$app/Contents/Resources/WireGuard-THIRD-PARTY-LICENSES.txt"
 chmod 755 "$app/Contents/MacOS/ytm-rs"
 # macOS wants numbers only: a nightly (0.2.34-nightly.20261110) shows as its base version.
 sed "s/@VERSION@/${version%%-*}/g" "$here/Info.plist" > "$app/Contents/Info.plist"

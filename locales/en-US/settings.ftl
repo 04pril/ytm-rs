@@ -576,6 +576,23 @@ settings-proxy-timed-out = the proxy didn't answer in time.
 settings-proxy-sign-in-refused = the proxy didn't accept the username or password.
 settings-proxy-not-found = couldn't find that proxy's address.
 settings-proxy-restart-desc = The new proxy setting is used from the next start.
+settings-wireguard = WireGuard
+settings-wireguard-profile = WireGuard profile
+settings-wireguard-pick = Choose .conf file…
+settings-wireguard-no-profile = No WireGuard profile is saved.
+settings-wireguard-summary = { $endpoint } · { $count ->
+    [one] 1 tunnel address
+   *[other] { $count } tunnel addresses
+}
+settings-wireguard-read-failed = Couldn't read the WireGuard profile.
+settings-wireguard-invalid = This isn't a supported full-tunnel WireGuard profile. It needs one peer and a DNS server address.
+settings-wireguard-keychain-failed = Couldn't save the WireGuard profile to the Keychain.
+settings-wireguard-unavailable = The WireGuard engine is unavailable. Connections are blocked.
+settings-proxy-invalid-marker = The saved proxy setting could not be read. Connections are blocked. Save a proxy mode in Settings › Advanced › Network and restart.
+settings-wireguard-test-restart = Save the profile and restart the app to test this setting.
+settings-wireguard-local-network = Network speakers are unavailable while WireGuard is on.
+settings-proxy-webview-os = This macOS version's WebKit cannot safely proxy sign-in. Update macOS and try again.
+settings-proxy-webview-failed = Couldn't configure the sign-in proxy. No connection was made.
 
 ## Storage
 
@@ -635,6 +652,7 @@ settings-esc = Esc
 ## Updates
 
 settings-updates = Updates
+settings-updates-fork-disabled = In-app updates are disabled in this fork.
 settings-updates-dev-build = Updates only work in the installed or portable app (this is a development build).
 settings-checking-for-updates = Checking for updates…
 settings-up-to-date = You're on the latest version ({ $version }).

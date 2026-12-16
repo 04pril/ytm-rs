@@ -1,0 +1,23 @@
+{
+  "__typename": "Playlist",
+  "name": "Example Mix",
+  "description": "Songs for <a href=\"spotify:genre:example\">a quiet evening</a>",
+  "ownerV2": {"data": {"__typename": "User", "name": "Example Curator"}},
+  "images": {"items": [{"sources": [
+    {"url": "https://example.invalid/mix-60", "width": 60, "height": 60},
+    {"url": "https://example.invalid/mix-640", "width": 640, "height": 640},
+    {"url": "https://example.invalid/mix-300", "width": 300, "height": 300}
+  ]}]},
+  "content": {
+    "totalCount": 3,
+    "items": [
+      {"itemV2": {"__typename": "TrackResponseWrapper", "data": {
+        "__typename": "Track", "uri": "spotify:track:0000000000000000000011", "name": "First Song",
+        "artists": {"items": [{"profile": {"name": "First Artist"}}]},
+        "albumOfTrack": {"name": "First Album", "coverArt": {"sources": [{"url": "https://example.invalid/first-64", "width": 64, "height": 64}]}},
+        "trackDuration": {"totalMilliseconds": 201000}
+      }}},
+      {"itemV2": {"__typename": "EpisodeResponseWrapper", "data": {"__typename": "Episode", "uri": "spotify:episode:0000000000000000000012"}}}
+    ]
+  }
+}

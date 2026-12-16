@@ -73,3 +73,24 @@ nav-all-downloads = All downloads
 nav-offline-track-missing = File unavailable
 nav-offline-downloads = Songs saved on this computer. They play from their files, so they work offline and without signing in.
 nav-no-downloads = No downloads yet. Download a song from its ⋮ menu, or a whole album or playlist from its page.
+
+## The dashboard, a swipe away from Home.
+
+dashboard-all = All
+dashboard-show-less = Show less
+dashboard-your-library = Your Library
+dashboard-spotify-sign-in = Sign in to Spotify for your playlists and Liked Songs here: Settings › Connections › Spotify account.
+dashboard-feed-failed = Couldn't load Spotify's Home
+dashboard-library-failed = Couldn't load your Spotify library: { $error }
+dashboard-play-failed = Couldn't play this from Spotify: { $error }
+dashboard-play-stopped = Couldn't play this from Spotify.
+dashboard-play-none = None of its songs were found on YouTube Music.
+dashboard-open = Open dashboard
+dashboard-to-home = Back to Home
+# A Spotify library row's cover: plays the playlist, album or artist named.
+dashboard-play-name = Play { $name }
+dashboard-list-failed = Couldn't load this from Spotify
+dashboard-more-failed = Couldn't load more songs: { $error }
+dashboard-list-empty = No songs here yet.
+dashboard-track-moved = This song has moved in the list. It's been reloaded; try again.
+dashboard-track-not-found = This song wasn't found on YouTube Music.

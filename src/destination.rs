@@ -180,6 +180,7 @@ pub fn all_have(members: &[Receiver], kind: Kind) -> bool {
 /// Settings › Find speakers on your network. Off, nothing listens on the network, so the
 /// firewall never asks; the speakers found are forgotten.
 pub fn set_allowed(on: bool) {
+    let on = on && !crate::proxy::wireguard_active();
     airplay::set_allowed(on);
     chromecast::set_allowed(on);
 }

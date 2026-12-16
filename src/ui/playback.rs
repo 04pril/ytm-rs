@@ -301,6 +301,28 @@ impl App {
         self.play_list_filling(tracks, start, None);
     }
 
+    pub(super) fn start_spotify_queue(&mut self, id: &str, tracks: Vec<Track>) {
+        self.queue_source = None;
+        self.queue_list = None;
+        self.radio_pending = None;
+        let queued = super::jam::to_come(self);
+        let played = self.queue.replace(tracks, 0, Some(QueueFill { id: id.to_owned(), load: 0, ran_out: false }));
+        if played {
+            super::jam::requeue(self, queued);
+        }
+        self.start_queue(played, Start::Usual);
+    }
+
+    pub(super) fn append_spotify_queue(&mut self, id: &str, tracks: Vec<Track>, more: bool) {
+        let Some(filled) = self.queue.fill_from(id, 0, tracks, more, true) else { return };
+        if filled.ran_out {
+            self.next();
+        } else if filled.was_at_end && !self.buffering {
+            self.prefetch_next();
+        }
+        self.top_up();
+    }
+
     /// `fill`: the queue is a playlist still coming in, and its other songs follow.
     pub(super) fn play_list_filling(&mut self, tracks: Vec<impl Into<Entry>>, start: usize, fill: Option<QueueFill>) {
         let tracks: Vec<Entry> = tracks.into_iter().map(Into::into).collect();
@@ -349,6 +371,7 @@ impl App {
         // starts a song's radio) does the same rather than starting it over.
         let seed = if self.playing_song().is(&t.id) {
             let Some(cur) = self.queue.keep_current() else { return };
+            self.cancel_spotify_resolve();
             super::jam::queue_replaced(self);
             self.queue_source = None;
             self.queue_list = None;
@@ -418,6 +441,7 @@ impl App {
 
     /// Whatever was about to play doesn't: something else does.
     pub(super) fn drop_pending_play(&mut self) {
+        self.cancel_spotify_resolve();
         self.play_pending = None;
         self.offline_play_pending = None;
         self.link_pending.take_if(|l| matches!(l, Link::Song { .. }));

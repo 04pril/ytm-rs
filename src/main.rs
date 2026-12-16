@@ -74,6 +74,7 @@ mod ui;
 mod update;
 mod video;
 mod webmusic;
+mod wireguard;
 mod ytdlp;
 mod ytm;
 mod vault;
@@ -116,7 +117,7 @@ fn main() -> eframe::Result {
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
         if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == turnstile::FLAG {
             // The parent hands its proxy setting down through the environment.
-            proxy::init(std::path::Path::new(""));
+            proxy::init_child();
             let language = args.next().and_then(|arg| arg.into_string().ok());
             i18n::init(language.as_deref());
         }
@@ -149,7 +150,7 @@ fn main() -> eframe::Result {
     trim_heap_periodically();
     update::clean_portable();
     stream::init_dev_hooks();
-    proxy::init(&data_dir());
+    let invalid_proxy = proxy::init(&data_dir());
     rtss::init(&data_dir());
     // Installed themes, before the saved one is looked up by its id.
     preset::load_installed(&preset::themes_dir(&data_dir()));
@@ -226,6 +227,13 @@ fn main() -> eframe::Result {
             let language = cc.storage.and_then(|storage| storage.get_string("language")).filter(|l| !l.is_empty());
             // Set the locale before any background work can format its first message.
             i18n::init(language.as_deref());
+            if invalid_proxy && should_show_startup_dialog(background, has_display()) {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title(tr!("settings-proxy"))
+                    .set_description(tr!("settings-proxy-invalid-marker"))
+                    .show();
+            }
 
             let ctx = cc.egui_ctx.clone();
             theme::install_style(&ctx);

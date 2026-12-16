@@ -15,6 +15,7 @@ mod comments;
 mod related;
 mod suggested;
 mod theme_store;
+mod dashboard;
 mod dev;
 mod dialogs;
 mod find;
@@ -86,6 +87,10 @@ pub use queue::Repeat;
 #[derive(Clone, PartialEq, Hash, Debug)]
 pub enum Page {
     Home,
+    /// Home's feed as a start page, beside Home: a sideways swipe away.
+    Dashboard,
+    /// A Spotify playlist, album or Liked Songs opened from the dashboard, by its URI.
+    SpotifyList(String),
     Explore,
     /// Explore's Show all for new releases: every new album and single.
     NewReleases,
@@ -604,6 +609,12 @@ pub struct App {
     back: Vec<Page>,
     forward: Vec<Page>,
     page_changed: f64,
+    /// Sliding between Home and the dashboard.
+    dash: dashboard::Slide,
+    /// The dashboard's facet, and what's being played from it.
+    dash_feed: dashboard::Feed,
+    /// YouTube Music or Spotify: the app's name and logo, its sidebar and its home.
+    service: dashboard::Service,
     /// Room the page leaves at its top and bottom for glass it scrolls under.
     page_insets: [f32; 2],
     /// When a video's picture last went to the background, and the cover to go back to.
@@ -1387,6 +1398,9 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             page_changed: 0.0,
+            dash: Default::default(),
+            dash_feed: Default::default(),
+            service: dashboard::Service::from_key(get("service").as_deref()),
             page_insets: [0.0, 0.0],
             page_scrolled: 0.0,
             video_art_at: 0.0,
@@ -1738,7 +1752,8 @@ impl App {
         app.request_liked(false);
         app.load_kept_downloaded();
         // Settings › Open on: in place, not a visit (nothing to go back to), and without
-        // the page transition.
+        // the page transition. Home is Spotify's, for Spotify.
+        let start = if start == Page::Home { app.service.home() } else { start };
         if start != Page::Home {
             app.page = start;
             app.page_loaded();
@@ -1934,6 +1949,9 @@ impl App {
                 _ => {}
             }
         }
+        if matches!(self.page, Page::Dashboard | Page::SpotifyList(_)) {
+            self.dash_feed.refresh = true;
+        }
         let changed = self.page_changed;
         self.page_loaded();
         self.page_changed = changed;
@@ -1965,11 +1983,19 @@ impl App {
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_) | Link::SongArtist { .. }));
         self.settings_query.clear();
         self.xfer.page_shown(&self.page);
+        // A service's pages turn the app to it.
+        if let Some(service) = dashboard::service_of(&self.page) {
+            self.service = service;
+        }
+        if matches!(self.page, Page::SpotifyList(_)) {
+            self.dash_feed.visit = true;
+        }
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);
         }
         let req = match &self.page.clone() {
-            Page::Home if !self.home_loading => {
+            // Sliding back from the dashboard, Home is as it was left.
+            Page::Home if !self.home_loading && (self.home.is_none() || !self.dash.switching) => {
                 self.home_loading = true;
                 self.home_mood = false;
                 Some(Req::Home(None, self.home_videos))
@@ -2010,6 +2036,8 @@ impl App {
         // The spinner is only for a page with nothing to show yet.
         let cached = match &self.page {
             Page::Home => self.home.is_some(),
+            // Its parts show their own loading.
+            Page::Dashboard | Page::SpotifyList(_) => true,
             Page::Explore | Page::NewReleases => self.explore.is_some(),
             Page::Mood(p) => self.mood.as_ref().is_some_and(|m| &m.params == p),
             Page::Album(id) | Page::Playlist(id) => self.opened(id).is_some(),
@@ -2413,6 +2441,7 @@ impl eframe::App for App {
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         self.mini.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
+        self.dashboard_resolved();
         let wall = clock();
         let focused = ctx.input(|i| i.focused);
         let pointer_over = ctx.input(|i| i.pointer.hover_pos()).is_some();
@@ -3339,6 +3368,7 @@ impl App {
         storage.set_string("seek_knob_always", b(self.seek_knob_always));
         storage.set_string("centered_search_bar", b(self.centered_search_bar));
         storage.set_string("artist_column", b(self.artist_column));
+        storage.set_string("service", self.service.key().to_owned());
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("download_liked", b(self.download_liked));

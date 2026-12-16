@@ -231,6 +231,8 @@ pub struct Transfer {
     pub signing_in: AtomicBool,
     /// Bumped on every sign-in or sign-out, so a slow account read can't undo a newer one.
     account_gen: std::sync::atomic::AtomicU64,
+    dashboard: Mutex<spotify::dashboard::Cache>,
+    dashboard_resolve: tokio::sync::Mutex<()>,
     cancel: AtomicBool,
     /// The YouTube Music sign-in and channel the running job goes to (`Api::epoch`).
     pinned: Mutex<Option<(Arc<Api>, u64)>>,
@@ -277,6 +279,8 @@ impl Transfer {
             checking: Mutex::new(None),
             signing_in: AtomicBool::new(false),
             account_gen: Default::default(),
+            dashboard: Default::default(),
+            dashboard_resolve: Default::default(),
             cancel: AtomicBool::new(false),
             pinned: Mutex::new(None),
             review_done: tokio::sync::Notify::new(),
@@ -322,12 +326,14 @@ impl Transfer {
                     *self.account.lock().unwrap() = Account::Failed(crate::tr!("transfer-error-save-sign-in", error = e.to_string()));
                     return;
                 }
+                self.dashboard.lock().unwrap().invalidate();
                 self.spotify_signed_in();
                 self.load_account(rt);
             }
             None => {
                 self.account_gen.fetch_add(1, Ordering::Relaxed);
                 crate::vault::delete(VAULT, &self.data_dir);
+                self.dashboard.lock().unwrap().invalidate();
                 crate::login::forget(&self.spotify_profile());
                 *self.account.lock().unwrap() = Account::SignedOut;
             }
@@ -366,6 +372,7 @@ impl Transfer {
                 Ok(a) => Account::SignedIn { name: a.name, library: a.library },
                 Err(e) if e.is::<spotify::SignedOut>() => {
                     crate::vault::delete(VAULT, &this.data_dir);
+                    this.dashboard.lock().unwrap().invalidate();
                     Account::Failed(e.to_string())
                 }
                 Err(e) => {

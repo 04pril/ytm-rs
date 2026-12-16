@@ -64,6 +64,9 @@ const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/rele
 const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
 pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
 
+// The feed publishes upstream binaries, not builds of this fork.
+const SELF_UPDATES: bool = false;
+
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
 /// `--after=<pid>`: wait for that process to exit first (see [`wait_for_predecessor`]).
@@ -439,6 +442,9 @@ pub fn apply_main() -> bool {
     if args.first().is_none_or(|a| a != APPLY_FLAG) {
         return false;
     }
+    if !SELF_UPDATES {
+        return true;
+    }
     #[cfg(windows)]
     if let [pid, installer, dir, scope, relaunch] = &args[1..] {
         wait_for_exit(pid.to_str().and_then(|p| p.parse().ok()).unwrap_or(0));
@@ -657,6 +663,10 @@ impl Updater {
 
     /// Check for a newer release and download it, in the background.
     pub fn check(&self) {
+        if !SELF_UPDATES {
+            self.set(State::Failed(crate::tr!("settings-updates-fork-disabled").to_owned()));
+            return;
+        }
         if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
             return;
         }
@@ -795,6 +805,9 @@ impl Updater {
     /// Run the downloaded installer silently once this process has exited, then
     /// (if `relaunch`) start the updated app.
     pub fn install(&self, relaunch: bool) {
+        if !SELF_UPDATES {
+            return;
+        }
         let State::Ready { installer, .. } = self.state() else { return };
         // An AppImage's binary is in its image, gone once it exits: the image file is
         // what's replaced and started again.
@@ -1099,6 +1112,16 @@ mod tests {
     use reqwest::{StatusCode, header::HeaderMap};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_fork_refuses_to_check_for_upstream_updates() {
+        for nightly in [false, true] {
+            let dir = std::env::temp_dir().join(format!("ytm-update-test-{}", uuid::Uuid::new_v4()));
+            let updater = super::Updater::new(&dir, nightly, || {});
+            updater.check();
+            assert!(matches!(updater.state(), super::State::Failed(_)));
+        }
+    }
 
     #[test]
     fn a_rate_limit_ends_when_github_says() {

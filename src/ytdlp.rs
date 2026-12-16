@@ -447,7 +447,7 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
     let out = child.wait_with_output();
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = out?;
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = crate::proxy::redact_tunnel_password(String::from_utf8_lossy(&out.stderr));
     // What yt-dlp warns about goes in the log: a sign-in it doesn't accept is only a
     // warning, and then it carries on signed out, so a song of the account's own then
     // reads as unavailable (#455).

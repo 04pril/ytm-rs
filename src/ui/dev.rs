@@ -134,7 +134,7 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `a:1` holds Alt down until `a:0`, `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `a:1` holds Alt down until `a:0`, `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `h:n` moves two fingers on a Mac trackpad n points sideways (right) over 0.1 s and holds them down until `hu:0` lifts them, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -147,6 +147,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Alt(bool),
         Wheel(f32),
         Swipe(egui::TouchPhase, f32),
+        Pad(egui::TouchPhase, f32),
         Shot(&'static str),
         Quit,
     }
@@ -181,6 +182,12 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     steps.extend((1..6).map(|i| (at + 0.02 * f64::from(i), Step::Swipe(egui::TouchPhase::Move, n / 6.0))));
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
+                ("h", _) if value.parse::<f32>().is_ok() => {
+                    let n: f32 = value.parse().unwrap_or(0.0);
+                    steps.push((at, Step::Pad(egui::TouchPhase::Start, 0.0)));
+                    steps.extend((1..=6).map(|i| (at + 0.016 * f64::from(i), Step::Pad(egui::TouchPhase::Move, n / 6.0))));
+                }
+                ("hu", _) => steps.push((at, Step::Pad(egui::TouchPhase::End, 0.0))),
                 ("s", _) => steps.push((at, Step::Shot(value))),
                 ("q", _) => steps.push((at, Step::Quit)),
                 _ => log::warn!("YTM_SCRIPT: can't read {step}"),
@@ -201,6 +208,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
             // Positive scrolls down, in lines.
             Step::Wheel(n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -*n), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }),
             Step::Swipe(phase, n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -*n), phase: *phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown }),
+            Step::Pad(phase, n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(*n, 0.0), phase: *phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Trackpad }),
             Step::Key(key) => {
                 for pressed in [true, false] {
                     raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });

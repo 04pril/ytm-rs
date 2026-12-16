@@ -761,8 +761,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 /// A chip at least `width` wide, its label in the middle: a row of them sharing a width.
 pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
     let chips = &crate::preset::active().app.chip_look;
-    let weight = if selected { chips.selected_weight.unwrap_or(chips.weight) } else { chips.weight };
-    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::weighted(weight, 13.5), Color32::PLACEHOLDER);
+    let text = chip_text(ui, label, selected);
     let (rect, resp) = ui.allocate_exact_size(vec2((text.size().x + 28.0).max(width), chips.height), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
@@ -811,6 +810,17 @@ pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Re
     let fg = theme::lerp_color(off_fg, on_fg, s);
     ui.painter().galley(rect.center() - text.size() / 2.0, text, fg);
     resp
+}
+
+fn chip_text(ui: &Ui, label: &str, selected: bool) -> std::sync::Arc<egui::Galley> {
+    let chips = &crate::preset::active().app.chip_look;
+    let weight = if selected { chips.selected_weight.unwrap_or(chips.weight) } else { chips.weight };
+    ui.painter().layout_no_wrap(label.to_owned(), theme::weighted(weight, 13.5), Color32::PLACEHOLDER)
+}
+
+/// How wide [`chip`] draws `label`, for a row that stops at the edge.
+pub fn chip_width(ui: &Ui, label: &str, selected: bool) -> f32 {
+    chip_text(ui, label, selected).size().x + 28.0
 }
 
 /// A selectable chip in the app's own look, whatever the theme. Now playing's tabs, always
@@ -2887,6 +2897,12 @@ fn scroll_strip<R>(
     let at = target.unwrap_or(out.state.clamped_offset().x);
     let goes = |nudge| shelf_offset_target(stops, at, nudge);
     let arrows = (goes(-1) < at - 0.5, goes(1) > at + 0.5);
+    if ui.is_enabled() {
+        // Not the arrows' way: from where it is now, mid-glide too.
+        let (x, max) = (out.state.clamped_offset().x, (out.content_size.x - out.inner_rect.width()).max(0.0));
+        let shown = Rect::from_min_size(out.inner_rect.min, vec2(out.inner_rect.width(), out.content_size.y)).intersect(ui.clip_rect());
+        super::dashboard::sideways_here(ui.ctx(), shown, (x > 0.5, x < max - 0.5));
+    }
     (out.inner, arrows, reached_end)
 }
 

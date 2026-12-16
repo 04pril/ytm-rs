@@ -152,6 +152,7 @@ impl App {
                 if self.playing_song().is(&t.id) {
                     return;
                 }
+                self.cancel_unstarted_spotify_resolve();
                 let entry = super::jam::host_entry(self, t, false);
                 self.queue.play_now(entry);
                 super::jam::reorder(self);

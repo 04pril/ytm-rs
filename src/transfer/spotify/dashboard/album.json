@@ -1,0 +1,26 @@
+{
+  "data": {
+    "albumUnion": {
+      "__typename": "Album",
+      "name": "Example Album",
+      "artists": {"items": [{"profile": {"name": "Example Artist"}}, {"profile": {"name": "Guest Artist"}}]},
+      "coverArt": {"sources": [
+        {"url": "https://example.invalid/album-64", "width": 64, "height": 64},
+        {"url": "https://example.invalid/album-640", "width": 640, "height": 640}
+      ]},
+      "tracksV2": {
+        "totalCount": 1,
+        "items": [
+          {
+            "track": {
+              "name": "Example Song",
+              "uri": "spotify:track:0000000000000000000003",
+              "artists": {"items": [{"profile": {"name": "Example Artist"}}]},
+              "duration": {"totalMilliseconds": 198000}
+            }
+          }
+        ]
+      }
+    }
+  }
+}

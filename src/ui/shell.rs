@@ -669,15 +669,22 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             ui.multiply_opacity(a);
         }
         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 16.0, theme::RED);
-        ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.6, Color32::WHITE));
-        widgets::play_triangle(ui, r.center() + vec2(0.5, 0.0), 4.6, Color32::WHITE);
+        let spotify = app.service == super::dashboard::Service::Spotify;
+        if spotify {
+            super::dashboard::spotify_mark(ui, r);
+        } else {
+            ui.painter().circle_filled(r.center(), 16.0, theme::RED);
+            ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.6, Color32::WHITE));
+            widgets::play_triangle(ui, r.center() + vec2(0.5, 0.0), 4.6, Color32::WHITE);
+        }
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
         ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
-        let text_r = if logo.logo_text.is_empty() {
+        let text_r = if spotify {
+            ui.label(egui::RichText::new("Spotify").font(theme::bold(22.0)).color(theme::text())).rect
+        } else if logo.logo_text.is_empty() {
             ui.label(egui::RichText::new("Music").font(theme::bold(22.0)).color(theme::text())).rect
         } else {
             logo_name(ui, &logo, app.accent_color())
@@ -688,7 +695,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let resp = named(resp, crate::tr!("settings-home"));
         let resp = if clickable { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
         if resp.clicked() {
-            app.actions.push(Action::Go(Page::Home));
+            app.actions.push(Action::Go(app.service.home()));
         }
     }
     ui.allocate_space(vec2(row_w, head.min_rect().height()));
@@ -760,21 +767,25 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
-    nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
-    nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
-    let jam_label = match app.jam.member_count() {
-        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
-        _ => crate::tr!("nav-listen-together").to_owned(),
-    };
-    nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+    // For Spotify, the library has the whole sidebar, as Spotify's own does.
+    let spotify = app.service == super::dashboard::Service::Spotify;
+    if !spotify {
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
+        nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+        let jam_label = match app.jam.member_count() {
+            n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
+            _ => crate::tr!("nav-listen-together").to_owned(),
+        };
+        nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
 
-    ui.add_space(14.0);
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    if !item.hide_divider {
-        ui.painter().rect_filled(line, 0.0, theme::glass(0.08));
+        ui.add_space(14.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        if !item.hide_divider {
+            ui.painter().rect_filled(line, 0.0, theme::glass(0.08));
+        }
+        ui.add_space(14.0 - 4.0 * t);
     }
-    ui.add_space(14.0 - 4.0 * t);
 
     let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
     // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
@@ -793,6 +804,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+        if spotify {
+            super::dashboard::sidebar_library(app, ui, icon_x, a);
+            return;
+        }
         if !app.logged_in {
             // The Library page asks itself (all but Downloads, which needs no account): two
             // prompts side by side would be one too many.
@@ -1285,6 +1300,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if show_logo && cfg!(target_os = "macos") {
             brand(app, ui);
         }
+        ui.add_space(8.0);
+        super::dashboard::service_switch(app, ui);
         ui.add_space(12.0);
 
         // Room for the account button, and the window buttons when they're over this row;

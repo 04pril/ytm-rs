@@ -9,6 +9,7 @@ fn main() {
     // older macOS, which it checks before tapping.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
+        macos_network();
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -21,6 +22,48 @@ fn main() {
             .compile()
             .expect("failed to embed Windows icon");
     }
+}
+
+fn macos_network() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "amd64",
+        _ => panic!("unsupported macOS architecture"),
+    };
+    let archive = out.join("libytmuwg.a");
+    println!("cargo:rerun-if-changed=vendor/wireguard");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let ok = Command::new("go")
+        .current_dir("vendor/wireguard")
+        .env("GOOS", "darwin")
+        .env("GOARCH", arch)
+        .env("CGO_ENABLED", "1")
+        .env("GOWORK", "off")
+        .args(["build", "-mod=readonly", "-trimpath", "-buildmode=c-archive", "-o"])
+        .arg(&archive)
+        .arg(".")
+        .status()
+        .expect("macOS builds need Go to build the static WireGuard engine");
+    assert!(ok.success(), "could not build the WireGuard engine: {ok}");
+
+    println!("cargo:rerun-if-changed=src/webview_proxy.m");
+    let object = out.join("webview_proxy.o");
+    let target = env::var("TARGET").unwrap();
+    let ok = Command::new("xcrun")
+        .args(["clang", "-target", &target, "-fobjc-arc", "-c", "src/webview_proxy.m", "-o"])
+        .arg(&object)
+        .status()
+        .expect("could not run the macOS SDK's clang");
+    assert!(ok.success(), "could not build the WebKit proxy bridge: {ok}");
+    println!("cargo:rustc-link-arg={}", object.display());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=ytmuwg");
+    println!("cargo:rustc-link-lib=framework=Network");
+    println!("cargo:rustc-link-lib=framework=Security");
+    println!("cargo:rustc-link-lib=framework=SystemConfiguration");
 }
 
 // The segment heap returns freed memory to the OS far more readily than the default

@@ -7,12 +7,12 @@
 //!   Linux and macOS, just those variables.
 //! - Off: always direct.
 //! - Custom: `http://host:port` or `socks5://host:port`, optionally `user:pass@`.
+//! - WireGuard: an app-local tunnel, or no network if it can't start.
 //!
 //! Streams and the requests that resolve them must leave from the same address (a
 //! stream URL is tied to the IP that asked for it), which one setting for everything
 //! guarantees. The setting is read once at launch; a change applies after a restart.
-//! The mode lives in `<data dir>/proxy`; a custom URL can carry a password, so it's
-//! kept in the credential store.
+//! The mode lives in `<data dir>/proxy`; a WireGuard profile lives only in the Keychain.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -27,6 +27,7 @@ pub enum Setting {
     System,
     Off,
     Custom(String),
+    WireGuard(Option<crate::wireguard::Profile>),
 }
 
 impl Setting {
@@ -36,6 +37,7 @@ impl Setting {
             Setting::System => crate::tr!("settings-proxy-use-system-system"),
             Setting::Off => crate::tr!("settings-proxy-off"),
             Setting::Custom(_) => crate::tr!("settings-custom"),
+            Setting::WireGuard(_) => crate::tr!("settings-wireguard"),
         }
     }
 
@@ -45,6 +47,7 @@ impl Setting {
             Setting::Off => None,
             Setting::Custom(u) => parse(u).ok(),
             Setting::System => system(),
+            Setting::WireGuard(_) => Some(TUNNEL.get().cloned().unwrap_or_else(blocked_proxy)),
         }
     }
 }
@@ -52,46 +55,108 @@ impl Setting {
 /// Environment variable that hands the setting to child processes (sign-in windows).
 const CHILD_ENV: &str = "YTM_PROXY_CHILD";
 const VAULT: &str = "proxy";
+#[cfg(target_os = "macos")]
+const WIREGUARD_VAULT: &str = "wireguard";
 
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
+static TUNNEL: OnceLock<url::Url> = OnceLock::new();
 
-/// Read the setting once at launch (child processes take their parent's).
-pub fn init(data_dir: &Path) {
-    let s = match std::env::var(CHILD_ENV) {
-        Ok(v) if v == "off" => Setting::Off,
-        Ok(v) if v == "system" => Setting::System,
-        Ok(v) => Setting::Custom(v),
-        Err(_) => load(data_dir),
-    };
+/// Port zero is not a valid TCP destination, even when other local proxies are running.
+fn blocked_proxy() -> url::Url {
+    url::Url::parse("http://127.0.0.1:0").unwrap()
+}
+
+pub fn init(data_dir: &Path) -> bool {
+    let saved = load(data_dir, || {
+        #[cfg(target_os = "macos")]
+        return crate::vault::get_keychain(WIREGUARD_VAULT, data_dir);
+        #[cfg(not(target_os = "macos"))]
+        Ok(None)
+    });
+    let invalid = saved.is_err();
+    let s = saved.unwrap_or(Setting::WireGuard(None));
+    if matches!(s, Setting::WireGuard(_)) {
+        #[cfg(target_os = "macos")]
+        if let Setting::WireGuard(Some(profile)) = &s
+            && let Some(proxy) = profile.start()
+        {
+            let _ = TUNNEL.set(proxy);
+        }
+        if TUNNEL.get().is_some() {
+            log::info!("proxy: WireGuard engine started");
+        } else {
+            log::warn!("proxy: WireGuard engine unavailable; connections are blocked");
+        }
+        let _ = ACTIVE.set(s);
+        return invalid;
+    }
     if let Some(p) = s.resolve() {
-        // Not `label`: the language isn't picked yet, and a message looked up now would
-        // pick English for the whole run.
+        // The language isn't picked yet; looking up the label would pick English.
         let mode = if matches!(s, Setting::Custom(_)) { "custom" } else { "system" };
         log::info!("proxy: {mode} ({})", redact(&p));
     }
+    let _ = ACTIVE.set(s);
+    invalid
+}
+
+pub fn init_child() {
+    let s = match std::env::var(CHILD_ENV) {
+        Ok(v) if v == "off" => Setting::Off,
+        Ok(v) if v == "system" => Setting::System,
+        Ok(v) if v == "wireguard" || v.starts_with("wireguard ") => {
+            if let Some(p) = v.strip_prefix("wireguard ").and_then(|u| parse(u).ok())
+                .filter(|u| u.scheme() == "socks5h" && u.host_str() == Some("127.0.0.1")
+                    && u.port().is_some_and(|port| port != 0) && has_login(u))
+            {
+                let _ = TUNNEL.set(p);
+            }
+            Setting::WireGuard(None)
+        }
+        Ok(v) => Setting::Custom(v),
+        Err(_) => Setting::WireGuard(None),
+    };
     let _ = ACTIVE.set(s);
 }
 
 /// The setting in effect for this run.
 pub fn active() -> &'static Setting {
-    ACTIVE.get_or_init(Setting::default)
+    ACTIVE.get().unwrap_or(&Setting::System)
+}
+
+pub fn wireguard_active() -> bool {
+    matches!(active(), Setting::WireGuard(_))
 }
 
 /// Whether requests go through a proxy this run: one set here, or the system's.
 pub fn in_use() -> bool {
     match active() {
-        Setting::Custom(_) => true,
+        Setting::Custom(_) | Setting::WireGuard(_) => true,
         Setting::System => system().is_some(),
         Setting::Off => false,
     }
 }
 
-pub fn load(data_dir: &Path) -> Setting {
-    match std::fs::read_to_string(data_dir.join("proxy")).unwrap_or_default().trim() {
+fn load(data_dir: &Path, saved_profile: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> std::io::Result<Setting> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid proxy mode");
+    let mode = match std::fs::read_to_string(data_dir.join("proxy")) {
+        Ok(mode) => mode,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(saved_profile(), Ok(None)) => return Ok(Setting::System),
+        Err(e) => return Err(e),
+    };
+    Ok(match mode.trim() {
+        "system" => Setting::System,
         "off" => Setting::Off,
         "custom" => crate::vault::get(VAULT, data_dir).and_then(|b| String::from_utf8(b).ok()).map_or(Setting::System, Setting::Custom),
-        _ => Setting::System,
-    }
+        "wireguard" => {
+            let profile = saved_profile().ok().flatten();
+            #[cfg(target_os = "macos")]
+            let profile = profile.and_then(crate::wireguard::Profile::parse);
+            #[cfg(not(target_os = "macos"))]
+            let profile = profile.and(None);
+            Setting::WireGuard(profile)
+        }
+        _ => return Err(invalid()),
+    })
 }
 
 pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
@@ -103,12 +168,27 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
             crate::vault::set(VAULT, data_dir, u.trim().as_bytes())?;
             "custom"
         }
+        #[cfg(target_os = "macos")]
+        Setting::WireGuard(Some(profile)) => {
+            crate::vault::set_keychain(WIREGUARD_VAULT, data_dir, profile.bytes())
+                .map_err(|_| anyhow::anyhow!(crate::tr!("settings-wireguard-keychain-failed")))?;
+            "wireguard"
+        }
+        Setting::WireGuard(_) => anyhow::bail!(crate::tr!("settings-wireguard-no-profile")),
     };
+    write_mode(data_dir, mode)?;
     if !matches!(s, Setting::Custom(_)) {
         crate::vault::delete(VAULT, data_dir);
     }
-    std::fs::write(data_dir.join("proxy"), mode)?;
+    #[cfg(target_os = "macos")]
+    if !matches!(s, Setting::WireGuard(_)) {
+        crate::vault::delete_keychain(WIREGUARD_VAULT, data_dir);
+    }
     Ok(())
+}
+
+fn write_mode(data_dir: &Path, mode: &str) -> std::io::Result<()> {
+    crate::cache::write_atomic(&data_dir.join("proxy"), mode.as_bytes())
 }
 
 /// Check a custom proxy URL: scheme, host and port.
@@ -199,16 +279,20 @@ fn build_for(n: u32) -> reqwest::Client {
         }
         _ => apply(reqwest::Client::builder()),
     };
-    waits(b)
+    let client = waits(b)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
-        .build()
-        .unwrap_or_default()
+        .build();
+    if wireguard_active() {
+        client.expect("could not build the WireGuard HTTP client")
+    } else {
+        client.unwrap_or_default()
+    }
 }
 
 /// Whether the proxy can be asked for another exit: a SOCKS proxy without a sign-in
 /// of its own, i.e. Tor (which isolates circuits by username).
 pub fn can_switch_exit() -> bool {
-    active().resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty())
+    !wireguard_active() && active().resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty())
 }
 
 /// Move to an exit where YouTube Music is offered (it isn't where the current one
@@ -243,6 +327,7 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
 
 fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder {
     match (s, s.resolve()) {
+        (Setting::WireGuard(_), Some(p)) => b.no_proxy().proxy(reqwest::Proxy::all(p.as_str()).expect("invalid WireGuard proxy")),
         // Outside Windows that's the environment, which reqwest reads by itself (NO_PROXY too).
         (Setting::System, _) if cfg!(not(windows)) => b,
         (_, Some(p)) => match reqwest::Proxy::all(p.as_str()) {
@@ -260,14 +345,22 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder 
 
 /// Hand the active setting to a child process (the sign-in windows). A proxy the
 /// webview can't use itself goes through the local relay instead.
-pub fn pass_to(cmd: &mut std::process::Command) {
-    let v = match (active(), RELAY.get()) {
+pub fn pass_to(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    cmd.env(CHILD_ENV, child_setting(active(), RELAY.get().copied())?);
+    Ok(())
+}
+
+fn child_setting(setting: &Setting, relay: Option<u16>) -> std::io::Result<String> {
+    Ok(match (setting, relay) {
         (Setting::Off, _) => "off".to_owned(),
-        (_, Some(port)) if needs_relay() => format!("http://127.0.0.1:{port}"),
+        (Setting::WireGuard(_), _) => TUNNEL.get().map_or_else(|| "wireguard".to_owned(), |p| format!("wireguard {p}")),
+        (_, port) if relay_proxy(setting).is_some() => {
+            let port = port.ok_or_else(|| std::io::Error::other(crate::tr!("settings-proxy-webview-failed")))?;
+            format!("http://127.0.0.1:{port}")
+        }
         (Setting::Custom(u), _) => u.clone(),
         (Setting::System, _) => "system".to_owned(),
-    };
-    cmd.env(CHILD_ENV, v);
+    })
 }
 
 static RELAY: OnceLock<u16> = OnceLock::new();
@@ -276,12 +369,16 @@ static RELAY: OnceLock<u16> = OnceLock::new();
 /// proxy at all, and for an HTTP one it would ask in a box of its own; WebKitGTK is
 /// only told a host and port. On Windows a system proxy is WebView2's own business.
 pub fn needs_relay() -> bool {
-    let p = match active() {
-        Setting::Custom(_) => active().resolve(),
-        _ if cfg!(target_os = "linux") => webkit_proxy(),
+    relay_proxy(active()).is_some()
+}
+
+fn relay_proxy(setting: &Setting) -> Option<url::Url> {
+    let p = match setting {
+        Setting::Custom(_) => setting.resolve(),
+        Setting::System if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
-    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https")
+    p.filter(|p| has_login(p) || !cfg!(target_os = "macos") && (p.scheme().starts_with("socks") || p.scheme() == "https"))
 }
 
 /// The proxy a WebKitGTK window is told. A system one that's `https://`, or that
@@ -303,13 +400,15 @@ fn no_proxy(host: &str) -> bool {
 /// forwards through the custom proxy with its credentials. Runs on the caller's
 /// tokio runtime for the life of the app.
 pub async fn start_relay() -> anyhow::Result<u16> {
+    let upstream = relay_proxy(active()).ok_or_else(|| anyhow::anyhow!("no sign-in proxy to relay"))?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {
         loop {
             let Ok((mut client, _)) = listener.accept().await else { continue };
+            let upstream = upstream.clone();
             tokio::spawn(async move {
-                if let Err(e) = relay_one(&mut client).await {
+                if let Err(e) = relay_one(&mut client, &upstream).await {
                     log::debug!("proxy relay: {e:#}");
                 }
             });
@@ -320,7 +419,7 @@ pub async fn start_relay() -> anyhow::Result<u16> {
     Ok(port)
 }
 
-async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
+async fn relay_one(client: &mut TcpStream, proxy: &url::Url) -> anyhow::Result<()> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         anyhow::ensure!(head.len() < 8192, "oversized request");
@@ -334,7 +433,8 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
         anyhow::bail!("{method} isn't CONNECT");
     }
     let (host, port) = target.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("bad target {target}"))?;
-    let mut upstream = match connect(host, port.parse()?).await {
+    let port = port.parse()?;
+    let mut upstream = match relay_connect(proxy, host, port).await {
         Ok(s) => s,
         Err(e) => {
             client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await?;
@@ -351,7 +451,32 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
 /// authenticated proxy asks for it in the window.) WebKitGTK goes by the desktop's
 /// proxy settings, which outside GNOME and KDE are usually none: it's told whichever
 /// proxy is in effect. `unbound`: no device-bound sessions (see `login::run`).
-pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder<'_> {
+pub fn webview<'a>(
+    b: wry::WebViewBuilder<'a>,
+    window: &'a tao::window::Window,
+    url: &str,
+    unbound: bool,
+) -> anyhow::Result<wry::WebView> {
+    #[cfg(target_os = "macos")]
+    if matches!(active(), Setting::Custom(_) | Setting::WireGuard(_)) {
+        use wry::WebViewBuilderExtMacos;
+        let p = match active() {
+            Setting::WireGuard(_) => TUNNEL.get().cloned().ok_or_else(|| anyhow::anyhow!(crate::tr!("settings-wireguard-unavailable")))?,
+            s => s.resolve().ok_or_else(|| anyhow::anyhow!(crate::tr!("settings-proxy-webview-failed")))?,
+        };
+        // A fresh data store cannot restore workers or network sessions before its proxy is set.
+        let config = macos_webview_proxy(&p)?;
+        // SAFETY: the bridge returns an owned WKWebViewConfiguration.
+        let config = unsafe { objc2::rc::Retained::from_raw(config.cast()) }.expect("missing WebKit configuration");
+        return Ok(crate::login::build_in(b.with_webview_configuration(config).with_url(url), window)?);
+    }
+    if wireguard_active() {
+        anyhow::bail!(crate::tr!("settings-wireguard-unavailable"));
+    }
+    Ok(crate::login::build_in(platform_webview(b, unbound).with_url(url), window)?)
+}
+
+fn platform_webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder<'_> {
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
@@ -379,9 +504,37 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
     b
 }
 
+#[cfg(target_os = "macos")]
+fn macos_webview_proxy(proxy: &url::Url) -> anyhow::Result<*mut std::ffi::c_void> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn ytm_webview_proxy(configuration: *mut *mut c_void, host: *const c_char, port: *const c_char, scheme: c_int, user: *const c_char, pass: *const c_char) -> c_int;
+    }
+    let host = CString::new(proxy.host_str().unwrap_or_default().trim_matches(['[', ']']))?;
+    let port = CString::new(proxy.port_or_known_default().unwrap_or(8080).to_string())?;
+    let user = CString::new(percent(proxy.username()).as_bytes()).map_err(|_| anyhow::anyhow!(crate::tr!("settings-proxy-webview-failed")))?;
+    let pass = CString::new(percent(proxy.password().unwrap_or_default()).as_bytes()).map_err(|_| anyhow::anyhow!(crate::tr!("settings-proxy-webview-failed")))?;
+    let (user, pass) = if has_login(proxy) { (user.as_ptr(), pass.as_ptr()) } else { (std::ptr::null(), std::ptr::null()) };
+    let scheme = match proxy.scheme() {
+        "socks5" | "socks5h" => 0,
+        "https" => 2,
+        _ => 1,
+    };
+    let mut config = std::ptr::null_mut();
+    // SAFETY: called on the main thread, with an out pointer and live C strings.
+    match unsafe { ytm_webview_proxy(&mut config, host.as_ptr(), port.as_ptr(), scheme, user, pass) } {
+        1 => Ok(config),
+        -1 => anyhow::bail!(crate::tr!("settings-proxy-webview-os")),
+        _ => anyhow::bail!(crate::tr!("settings-proxy-webview-failed")),
+    }
+}
+
 /// For yt-dlp: `--proxy <url>`, or `--proxy ""` (direct) when the proxy is off. One with
 /// a password goes by `ytdlp_env` instead: other programs can read a command line.
 pub fn ytdlp_args() -> Vec<String> {
+    if wireguard_active() {
+        return vec!["--ignore-config".into(), "--no-plugin-dirs".into(), "--no-remote-components".into()];
+    }
     match (active(), active().resolve()) {
         (_, Some(p)) if !has_login(&p) => vec!["--proxy".into(), p.to_string()],
         (Setting::Off, None) => vec!["--proxy".into(), String::new()],
@@ -391,18 +544,42 @@ pub fn ytdlp_args() -> Vec<String> {
 
 /// A proxy with a login, in the environment yt-dlp reads when it isn't given `--proxy`.
 pub fn ytdlp_env(cmd: &mut std::process::Command) {
-    let Some(p) = active().resolve().filter(has_login) else { return };
+    ytdlp_env_for(cmd, active());
+}
+
+fn ytdlp_env_for(cmd: &mut std::process::Command, setting: &Setting) {
+    let wireguard = matches!(setting, Setting::WireGuard(_));
+    let Some(p) = setting.resolve().filter(|p| wireguard || has_login(p)) else { return };
+    let remove = |key: &std::ffi::OsStr| {
+        key.to_str().is_some_and(|key| key.eq_ignore_ascii_case("no_proxy")
+            || wireguard && ["http_proxy", "https_proxy", "all_proxy"].iter().any(|p| key.eq_ignore_ascii_case(p)))
+    };
+    let keys: Vec<_> = std::env::vars_os().map(|(key, _)| key)
+        .chain(cmd.get_envs().map(|(key, _)| key.to_owned())).filter(|key| remove(key)).collect();
+    for key in keys {
+        cmd.env_remove(key);
+    }
     let url = p.to_string();
     // Lowercase wins on Unix; on Windows these are the same variables.
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         cmd.env(name, &url);
     }
-    // Like `--proxy`, for everything.
-    cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+    if wireguard {
+        cmd.env("ALL_PROXY", &url).env("all_proxy", &url);
+    }
 }
 
 fn has_login(p: &url::Url) -> bool {
     !p.username().is_empty() || p.password().is_some()
+}
+
+pub fn redact_tunnel_password(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    if let Some(password) = TUNNEL.get().and_then(url::Url::password)
+        && text.contains(password)
+    {
+        return text.replace(password, "•••").into();
+    }
+    text
 }
 
 /// A TCP connection to `host:port`, through the active proxy when there is one.
@@ -411,19 +588,40 @@ pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
     let Some(p) = active().resolve().or_else(env_proxy) else {
         return Ok(TcpStream::connect((host, port)).await?);
     };
-    let (ph, pp) = (p.host_str().unwrap_or_default().to_owned(), p.port_or_known_default().unwrap_or(8080));
-    let mut s = TcpStream::connect((ph.as_str(), pp)).await?;
+    proxy_connect(&p, host, port).await
+}
+
+async fn proxy_tcp(p: &url::Url) -> std::io::Result<TcpStream> {
+    let host = p.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    TcpStream::connect((host, p.port_or_known_default().unwrap_or(8080))).await
+}
+
+async fn proxy_connect(p: &url::Url, host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    let mut s = proxy_tcp(p).await?;
     match p.scheme() {
-        "socks5" | "socks5h" => socks5(&mut s, &p, host, port).await?,
-        "http" => http_connect(&mut s, &p, host, port).await?,
+        "socks5" | "socks5h" => socks5(&mut s, p, host, port).await?,
+        "http" => http_connect(&mut s, p, host, port).await?,
         other => anyhow::bail!("can't tunnel through a {other}:// proxy"),
     }
     Ok(s)
 }
 
-async fn http_connect(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyhow::Result<()> {
+trait RelayStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RelayStream for T {}
+
+async fn relay_connect(p: &url::Url, host: &str, port: u16) -> anyhow::Result<Box<dyn RelayStream>> {
+    if p.scheme() == "https" {
+        let tls = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new()?);
+        let mut s = tls.connect(p.host_str().unwrap_or_default().trim_matches(['[', ']']), proxy_tcp(p).await?).await?;
+        http_connect(&mut s, p, host, port).await?;
+        return Ok(Box::new(s));
+    }
+    Ok(Box::new(proxy_connect(p, host, port).await?))
+}
+
+async fn http_connect(s: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin), p: &url::Url, host: &str, port: u16) -> anyhow::Result<()> {
     let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
-    if !p.username().is_empty() {
+    if has_login(p) {
         use base64::Engine;
         let user = percent(p.username());
         let pass = percent(p.password().unwrap_or_default());
@@ -444,7 +642,7 @@ async fn http_connect(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) ->
 }
 
 async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyhow::Result<()> {
-    let auth = !p.username().is_empty();
+    let auth = has_login(p);
     s.write_all(if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?;
     let mut reply = [0u8; 2];
     s.read_exact(&mut reply).await?;
@@ -500,8 +698,8 @@ fn socks5_connect(host: &str, port: u16) -> Vec<u8> {
     req
 }
 
-fn percent(s: &str) -> String {
-    url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+fn percent(s: &str) -> std::borrow::Cow<'_, str> {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy()
 }
 
 /// `HTTPS_PROXY`/`HTTP_PROXY`, which reqwest honours by itself; Listen together reads them here.
@@ -563,6 +761,10 @@ fn windows_proxy() -> Option<(bool, String)> {
 
 /// Try a setting before saving it: one request through it to YouTube Music.
 pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
+    if wireguard_active() || matches!(s, Setting::WireGuard(_)) {
+        anyhow::ensure!(s == active(), crate::tr!("settings-wireguard-test-restart"));
+        anyhow::ensure!(TUNNEL.get().is_some(), crate::tr!("settings-wireguard-unavailable"));
+    }
     if let Setting::Custom(u) = s {
         parse(u)?;
     }
@@ -608,6 +810,130 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_proxy_marker_never_selects_system() {
+        let dir = std::env::temp_dir().join(format!("ytm-proxy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        assert_eq!(load(&dir, || Ok(None)).unwrap(), Setting::System);
+        assert!(load(&dir, || Ok(Some(Vec::new()))).is_err());
+        assert!(load(&dir, || anyhow::bail!("keychain inaccessible")).is_err());
+        let marker = dir.join("proxy");
+        std::fs::create_dir(&marker).unwrap();
+        assert!(load(&dir, || Ok(None)).is_err());
+        std::fs::remove_dir(&marker).unwrap();
+        for broken in [&b""[..], b"wireg", b"\xff"] {
+            std::fs::write(&marker, broken).unwrap();
+            assert!(load(&dir, || Ok(None)).is_err());
+        }
+        write_mode(&dir, "wireguard").unwrap();
+        let before = std::fs::File::open(&marker).unwrap();
+        write_mode(&dir, "off").unwrap();
+        assert_eq!(load(&dir, || anyhow::bail!("must not need Keychain")).unwrap(), Setting::Off);
+        let old = std::io::read_to_string(before).unwrap();
+        assert_eq!(old, "wireguard");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn downloader_cannot_inherit_mixed_case_proxy_overrides() {
+        let mut cmd = std::process::Command::new("/usr/bin/env");
+        cmd.env_clear()
+            .env("No_Proxy", ".youtube.com")
+            .env("nO_pRoXy", "*")
+            .env("Https_Proxy", "http://unrelated.invalid:3128")
+            .env("YTM_TEST_KEEP", "yes");
+        ytdlp_env_for(&mut cmd, &Setting::WireGuard(None));
+        let env = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        assert!(!env.lines().any(|line| line.to_ascii_lowercase().starts_with("no_proxy=")));
+        assert!(!env.contains("unrelated.invalid"));
+        assert!(env.lines().any(|line| line == "https_proxy=http://127.0.0.1:0/"));
+        assert!(env.lines().any(|line| line == "YTM_TEST_KEEP=yes"));
+    }
+
+    #[test]
+    fn authenticated_custom_child_gets_only_the_relay() {
+        for scheme in ["http", "https", "socks5h"] {
+            let custom = Setting::Custom(format!("{scheme}://fixture:example@upstream.invalid:8100"));
+            assert_eq!(child_setting(&custom, Some(3100)).unwrap(), "http://127.0.0.1:3100");
+            assert!(child_setting(&custom, None).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_sends_percent_decoded_proxy_credentials() {
+        use base64::Engine;
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = parse(&format!("http://f+%26:p+&%25@{}", upstream.local_addr().unwrap())).unwrap();
+        let client = async {
+            let mut sock = TcpStream::connect(relay.local_addr().unwrap()).await.unwrap();
+            sock.write_all(b"CONNECT remote.invalid:443 HTTP/1.1\r\n\r\n").await.unwrap();
+            sock.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            sock.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 "));
+        };
+        let service = async {
+            relay_one(&mut relay.accept().await.unwrap().0, &proxy).await.unwrap();
+        };
+        let peer = async {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(sock.read_u8().await.unwrap());
+            }
+            let auth = std::str::from_utf8(&head).unwrap().lines()
+                .find_map(|line| line.strip_prefix("Proxy-Authorization: Basic ")).unwrap();
+            assert!(base64::engine::general_purpose::STANDARD.decode(auth).unwrap() == b"f+&:p+&%");
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+        };
+        tokio::time::timeout(CONNECT, async { tokio::join!(client, service, peer); }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wireguard_with_engine_down_does_not_connect_directly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = apply_with(reqwest::Client::builder(), &Setting::WireGuard(None))
+            .timeout(CONNECT)
+            .build()
+            .unwrap();
+        tokio::select! {
+            biased;
+            direct = listener.accept() => panic!("WireGuard opened a direct connection: {:?}", direct.unwrap().1),
+            result = client.get(url).send() => assert!(result.unwrap_err().is_connect()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires a running ytmuwg-testpeer"]
+    async fn wireguard_http_uses_tunnel_dns_and_transport() {
+        let path = std::env::var_os("YTM_TEST_WIREGUARD_PROFILE").expect("path to testpeer's client.conf");
+        let profile = crate::wireguard::Profile::read(Path::new(&path)).unwrap();
+        assert!(TUNNEL.set(profile.start().expect("engine did not start")).is_ok());
+        let result = apply_with(reqwest::Client::builder(), &Setting::WireGuard(Some(profile)))
+            .timeout(CONNECT)
+            .build()
+            .unwrap()
+            .get("http://fixture.test/")
+            .send()
+            .await;
+        let result = match result {
+            Ok(r) => r.error_for_status().unwrap().text().await,
+            Err(e) => Err(e),
+        };
+        crate::wireguard::stop();
+        assert_eq!(result.unwrap(), "through-tunnel");
+    }
 
     /// A line where finding YouTube's servers takes 6 s (#777): the client waits for it
     /// rather than give up on the first contact. Time is paused, so the wait is instant.

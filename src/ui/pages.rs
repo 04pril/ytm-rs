@@ -32,16 +32,26 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
+    // At the window's right edge: clear of where it resizes the window.
+    ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
+    if super::dashboard::paired(&page) {
+        super::dashboard::carousel(app, ui, now, &mut |app, ui, page, shown| scrolled(app, ui, page, now, t, shown));
+    } else {
+        scrolled(app, ui, &page, now, t, true);
+    }
+}
+
+/// `page` in its own scroll, `t` of the way in. Only the page `shown` (not the one a slide
+/// is bringing in or taking away) reports its scroll, picks and nearing its end.
+fn scrolled(app: &mut App, ui: &mut Ui, page: &Page, now: f64, t: f32, shown: bool) {
     let insets = app.page_insets;
-    if page == Page::Home && app.look().app.scrollbar_home_hidden {
+    if *page == Page::Home && app.look().app.scrollbar_home_hidden {
         let bar = &mut ui.spacing_mut().scroll;
         (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
     }
     // Each page (each album, each search) keeps its own scroll position.
     // A search's Show all too, so closing it goes back to where the results were.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
-    // At the window's right edge: clear of where it resizes the window.
-    ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
+    let mut area = egui::ScrollArea::vertical().id_salt(("page", page, app.search_all_shown())).auto_shrink(false);
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
     if let Some(y) = super::dev_var("YTM_SCROLL").and_then(|v| v.parse::<f32>().ok()) {
         area = area.vertical_scroll_offset(y);
@@ -51,11 +61,13 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         ui.add_space(18.0 * (1.0 - t) + insets[0]);
         // Choosing a match for a transferred song follows onto every page but the
         // transfer's own, so hunting the right version never looks like it lost the pick.
-        if page != Page::Transfer {
+        if *page != Page::Transfer {
             super::transfer::pick_banner(app, ui);
         }
-        match &page {
+        match page {
             Page::Home => home(app, ui, now),
+            Page::Dashboard => super::dashboard::page(app, ui, now),
+            Page::SpotifyList(uri) => super::dashboard::list_page(app, ui, uri, now),
             Page::Explore => explore(app, ui, now),
             Page::NewReleases => new_releases(app, ui, now),
             Page::Mood(p) => mood(app, ui, p, now),
@@ -69,10 +81,13 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         }
         ui.add_space(40.0 + insets[1]);
     });
+    if !shown {
+        return;
+    }
     app.page_scrolled = out.state.clamped_offset().y;
-    selection_bar(app, ui.ctx(), &page, out.inner_rect);
+    selection_bar(app, ui.ctx(), page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
-    if page == Page::Home {
+    if *page == Page::Home {
         let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
         if let Some(h) = &mut app.home {
             // A failed fetch reports nothing (it's a quiet request): allow a retry later.
@@ -3267,8 +3282,10 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         let label = tr!("settings-local-network");
-        setting_row(ui, label, Some(tr!("settings-local-network-desc")), |ui| {
-            if toggle(ui, &mut app.local_network, label).changed() {
+        let wireguard = crate::proxy::wireguard_active();
+        let desc = if wireguard { tr!("settings-wireguard-local-network") } else { tr!("settings-local-network-desc") };
+        setting_row(ui, label, Some(desc), |ui| {
+            if !wireguard && toggle(ui, &mut app.local_network, label).changed() {
                 app.set_local_network();
             }
         });
@@ -4808,7 +4825,14 @@ fn network(app: &mut App, ui: &mut Ui) {
         let btn = dropdown_button(ui, app.proxy_mode.label(), 220.0, tr!("settings-proxy"));
         widgets::menu_popup(&btn).show(|ui| {
             widgets::menu_body(ui, 220.0);
-            for s in [Setting::System, Setting::Off, Setting::Custom(String::new())] {
+            let modes = [
+                Setting::System,
+                Setting::Off,
+                Setting::Custom(String::new()),
+                #[cfg(target_os = "macos")]
+                Setting::WireGuard(None),
+            ];
+            for s in modes {
                 if option_row(ui, s.label(), same(&s, &app.proxy_mode)).clicked() {
                     pick = Some(s);
                     ui.close();
@@ -4820,8 +4844,8 @@ fn network(app: &mut App, ui: &mut Ui) {
         app.proxy_error = None;
         *app.proxy_test.lock().unwrap() = None;
         app.proxy_mode = s.clone();
-        // System and Off take effect as picked; a custom address once it's saved.
-        if !matches!(s, Setting::Custom(_)) {
+        // Custom and WireGuard need an address or profile before they can be saved.
+        if matches!(s, Setting::System | Setting::Off) {
             match proxy::save(app.backend.data_dir(), &s) {
                 Ok(()) => app.proxy_saved = s,
                 Err(e) => app.proxy_error = Some(format!("{e:#}")),
@@ -4876,6 +4900,43 @@ fn network(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(12.0);
         }
+        #[cfg(target_os = "macos")]
+        Setting::WireGuard(_) => {
+            divider(ui);
+            let desc = match &app.proxy_saved {
+                Setting::WireGuard(Some(p)) => tr!("settings-wireguard-summary", endpoint = &p.endpoint, count = p.addresses as u64),
+                _ => tr!("settings-wireguard-no-profile").to_owned(),
+            };
+            let mut picked = false;
+            setting_row(ui, tr!("settings-wireguard-profile"), Some(&desc), |ui| {
+                picked = pill(ui, tr!("settings-wireguard-pick"), None, false).clicked();
+            });
+            if picked
+                && let Some(path) = super::picking(|| rfd::FileDialog::new()
+                    .set_title(tr!("settings-wireguard-pick"))
+                    .add_filter("WireGuard", &["conf"])
+                    .pick_file())
+            {
+                app.proxy_error = None;
+                *app.proxy_test.lock().unwrap() = None;
+                match crate::wireguard::Profile::read(&path).and_then(|p| {
+                    let s = Setting::WireGuard(Some(p));
+                    proxy::save(app.backend.data_dir(), &s)?;
+                    Ok(s)
+                }) {
+                    Ok(s) => {
+                        app.proxy_saved = s.clone();
+                        app.proxy_mode = s;
+                    }
+                    Err(e) => app.proxy_error = Some(format!("{e:#}")),
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Setting::WireGuard(_) => {
+            divider(ui);
+            setting_row(ui, tr!("settings-wireguard"), Some(tr!("settings-wireguard-unavailable")), |_| {});
+        }
         Setting::Off => {}
     }
     if let Some(e) = &app.proxy_error {
@@ -4895,6 +4956,10 @@ fn network(app: &mut App, ui: &mut Ui) {
         } else if pill(ui, tr!("settings-test"), None, false).clicked() {
             let s = match &app.proxy_mode {
                 Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
+                Setting::WireGuard(_) => match &app.proxy_saved {
+                    s @ Setting::WireGuard(_) => s.clone(),
+                    _ => Setting::WireGuard(None),
+                },
                 other => other.clone(),
             };
             let (slot, b) = (app.proxy_test.clone(), app.backend.clone());
@@ -5116,6 +5181,10 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
             }
             widgets::menu_divider(ui);
             super::nowplaying::menu_caption(ui, tr!("settings-on-your-network"));
+            if crate::proxy::wireguard_active() {
+                super::nowplaying::menu_caption(ui, tr!("settings-wireguard-local-network"));
+                return;
+            }
             // Speakers need the network looked over, which Windows' firewall asks about:
             // only once it's asked for. The menu stays open for them to turn up. It's the
             // setting in Settings › Playback, so it stays on: its switch turns it off here too.

@@ -1,0 +1,76 @@
+{
+  "data": {
+    "home": {
+      "__typename": "HomeResponsePayload",
+      "homeChips": [],
+      "sectionContainer": {
+        "sections": {
+          "items": [
+            {
+              "uri": "spotify:section:fixture-radio",
+              "data": {"__typename": "HomeGenericSectionData", "title": {"transformedLabel": "Popular radio"}},
+              "sectionItems": {
+                "items": [
+                  {
+                    "uri": "spotify:playlist:0000000000000000000001",
+                    "data": null,
+                    "content": {
+                      "__typename": "PlaylistResponseWrapper",
+                      "data": {
+                        "__typename": "Playlist",
+                        "uri": "spotify:playlist:0000000000000000000001",
+                        "name": "Example Radio",
+                        "format": "inspiredby-mix",
+                        "description": "With <a href=spotify:playlist:0000000000000000000005>First Artist</a> &#x2F; Second Artist &amp; more",
+                        "images": {"items": [{"sources": [{"width": 300, "url": "https://example.invalid/radio-large"}, {"width": 64, "url": "https://example.invalid/radio"}]}]},
+                        "ownerV2": {"data": {"name": "Spotify"}}
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "uri": "spotify:section:fixture-music",
+              "data": {"__typename": "HomeGenericSectionData", "title": {"transformedLabel": "Popular albums and singles"}},
+              "sectionItems": {
+                "items": [
+                  {
+                    "content": {
+                      "__typename": "AlbumResponseWrapper",
+                      "data": {
+                        "__typename": "Album",
+                        "uri": "spotify:album:0000000000000000000002",
+                        "name": "Example Album",
+                        "artists": {"items": [{"profile": {"name": "First Artist"}}, {"profile": {"name": "Second Artist"}}]},
+                        "coverArt": {"sources": [{"width": 64, "url": "https://example.invalid/album"}]}
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "uri": "spotify:section:fixture-shortcuts",
+              "data": {"__typename": "HomeShortsSectionData"},
+              "sectionItems": {
+                "items": [
+                  {
+                    "content": {
+                      "__typename": "PlaylistResponseWrapper",
+                      "data": {
+                        "__typename": "Playlist",
+                        "uri": "spotify:playlist:0000000000000000000004",
+                        "name": "Example Shortcut"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

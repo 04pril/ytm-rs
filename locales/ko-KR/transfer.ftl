@@ -158,3 +158,5 @@ transfer-error-no-songs = 해당 Spotify 재생목록에 곡이 없습니다
 transfer-error-library-sign-in = Spotify가 라이브러리를 반환하지 않았습니다. Spotify에 다시 로그인하세요
 transfer-error-liked-sign-in = Spotify가 좋아요 표시한 곡을 반환하지 않았습니다. Spotify에 다시 로그인하세요
 transfer-error-expired = Spotify 로그인이 만료되었습니다. Spotify에 다시 로그인하세요
+transfer-error-unsupported-spotify-playback = 이 Spotify 항목은 YouTube Music 노래로 재생할 수 없습니다.
+transfer-error-spotify-playback-account-changed = Spotify 재생목록을 준비하는 동안 계정이 바뀌었습니다.

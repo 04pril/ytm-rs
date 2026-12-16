@@ -58,7 +58,7 @@ document.addEventListener('DOMContentLoaded', function () {
 pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    crate::proxy::pass_to(&mut cmd);
+    crate::proxy::pass_to(&mut cmd)?;
     crate::login::webkit_env(&mut cmd);
     // The player can use XWayland for window controls while verification uses native Wayland.
     #[cfg(target_os = "linux")]
@@ -158,8 +158,8 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
     let proxy = event_loop.create_proxy();
     let loaded_proxy = proxy.clone();
     let mut context = WebContext::new(Some(profile_dir));
-    let webview = crate::login::build_in(
-        crate::proxy::webview(WebViewBuilder::new_with_web_context(&mut context), false)
+    let webview = crate::proxy::webview(
+        WebViewBuilder::new_with_web_context(&mut context)
             .with_initialization_script(BRIDGE)
             .with_focused(false)
             .with_ipc_handler(move |req| {
@@ -169,9 +169,10 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
                 if matches!(ev, PageLoadEvent::Finished) {
                     let _ = loaded_proxy.send_event(r#"{"type":"loaded"}"#.to_owned());
                 }
-            })
-            .with_url(CHALLENGE),
+            }),
         &window,
+        CHALLENGE,
+        false,
     )?;
 
     let started = Instant::now();

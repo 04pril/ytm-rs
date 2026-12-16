@@ -125,7 +125,7 @@ Download `ytm-rs-setup-<version>.exe` and run it. Most PCs (Intel or AMD) need t
 <details>
 <summary><b>macOS</b></summary>
 
-Download `ytm-rs-setup-<version>-macos-aarch64.dmg` (Apple silicon) or `-macos-x86_64.dmg` (Intel), open it, and drag **ytm-rs** to Applications. Requires macOS 11 or later.
+Download `ytm-rs-setup-<version>-macos-aarch64.dmg` (Apple silicon) or `-macos-x86_64.dmg` (Intel), open it, and drag **ytm-rs** to Applications. Requires macOS 13 or later.
 
 The app isn't notarized, so macOS blocks it the first time you open it. To allow it:
 
@@ -230,7 +230,7 @@ The app is at `target/release/ytm-rs`.
 <details>
 <summary><b>macOS</b></summary>
 
-Install the Xcode command line tools (`xcode-select --install`), then build and wrap it in an app bundle:
+Install the Xcode command line tools (`xcode-select --install`) and [Go 1.27](https://go.dev/dl/), then build and wrap it in an app bundle:
 
 ```sh
 cargo build --release
@@ -238,6 +238,14 @@ sh macos/bundle.sh target/release/ytm-rs "$(grep -m1 '^version' Cargo.toml | cut
 ```
 
 The app is at `target/release/ytm-rs.app`.
+
+To tunnel just ytm-rs, choose **WireGuard** under **Settings › Advanced › Network › Proxy**,
+pick a full-tunnel `.conf`, and restart. The profile is stored in your login Keychain.
+If the tunnel cannot connect, ytm-rs won't connect directly. Only a hostname in the
+WireGuard peer's endpoint may use system DNS to bootstrap the tunnel; app lookups
+go through the tunnel. Network speaker discovery is disabled in this mode. Proxied
+sign-in requires macOS 14 or later with a WebKit update that prevents proxy DNS leaks.
+The proxied sign-in window does not offer passkeys.
 
 </details>
 

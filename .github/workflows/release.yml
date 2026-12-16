@@ -379,7 +379,7 @@ jobs:
         arch: [aarch64, x86_64]
     name: macos (${{ matrix.arch }})
     env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
       VERSION: ${{ needs.prepare.outputs.version }}
       YTM_VERSION: ${{ needs.prepare.outputs.version }}
       YTM_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
@@ -390,6 +390,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.arch }}-apple-darwin
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: vendor/wireguard/go.mod
+          cache-dependency-path: vendor/wireguard/go.sum
 
       - uses: Swatinem/rust-cache@v2
         with:

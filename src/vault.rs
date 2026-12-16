@@ -291,20 +291,21 @@ pub fn delete(name: &str, data_dir: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn get_keychain(name: &str, data_dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+#[cfg(any(windows, target_os = "macos"))]
+pub fn get_os_store(name: &str, data_dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     store::get(&key(name, data_dir))
 }
 
-#[cfg(target_os = "macos")]
-pub fn set_keychain(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
+#[cfg(any(windows, target_os = "macos"))]
+pub fn set_os_store(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
     store::set(&key(name, data_dir), secret)
 }
 
-#[cfg(target_os = "macos")]
-pub fn delete_keychain(name: &str, data_dir: &Path) {
+#[cfg(any(windows, target_os = "macos"))]
+pub fn delete_os_store(name: &str, data_dir: &Path) {
     if store::delete(&key(name, data_dir)).is_err() {
-        log::warn!("couldn't delete {name} from the Keychain");
+        let store = if cfg!(windows) { "Credential Manager" } else { "Keychain" };
+        log::warn!("couldn't delete {name} from {store}");
     }
 }
 

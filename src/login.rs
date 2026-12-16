@@ -86,7 +86,7 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
         .spawn(move || {
             let res = std::env::current_exe().and_then(|exe| {
                 let mut cmd = std::process::Command::new(exe);
-                crate::proxy::pass_to(&mut cmd)?;
+                crate::proxy::pass_to(&mut cmd, &profile_dir)?;
                 webkit_env(&mut cmd);
                 cmd.arg(site.flag())
                     .arg(&profile_dir)

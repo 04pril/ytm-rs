@@ -100,6 +100,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: vendor/wireguard/go.mod
+          cache-dependency-path: vendor/wireguard/go.sum
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -212,13 +217,13 @@ jobs:
           Copy-Item $exe.FullName "installer\Output\$name" -Force
           Get-AuthenticodeSignature "installer\Output\$name" | Format-List Status, StatusMessage
 
-      # The portable zip: the exe, the marker that makes it portable, README and LICENSE.
       - name: Build portable zip
         run: |
           $out = "installer\Output\portable${{ matrix.suffix }}"
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "${{ matrix.bin }}\ytm-rs.exe", installer\portable.txt, README.md, LICENSE $out
-          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ytm-rs-portable-$env:VERSION${{ matrix.suffix }}.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
+          Copy-Item "${{ matrix.bin }}\ytm-rs.exe", "${{ matrix.bin }}\ytm-rs-wireguard.exe", installer\portable.txt, README.md, LICENSE $out
+          Copy-Item vendor\wireguard\THIRD_PARTY_LICENSES.txt "$out\WIREGUARD-LICENSES.txt"
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ytm-rs-portable-$env:VERSION${{ matrix.suffix }}.zip" -C $out ytm-rs.exe ytm-rs-wireguard.exe portable.txt README.md LICENSE WIREGUARD-LICENSES.txt
           if ($LASTEXITCODE) { exit 1 }
 
       - uses: actions/upload-artifact@v5

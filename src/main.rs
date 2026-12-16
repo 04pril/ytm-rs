@@ -227,11 +227,16 @@ fn main() -> eframe::Result {
             let language = cc.storage.and_then(|storage| storage.get_string("language")).filter(|l| !l.is_empty());
             // Set the locale before any background work can format its first message.
             i18n::init(language.as_deref());
-            if invalid_proxy && should_show_startup_dialog(background, has_display()) {
+            let proxy_error = invalid_proxy.then(|| tr!("settings-proxy-invalid-marker"));
+            #[cfg(windows)]
+            let proxy_error = proxy_error.or_else(|| proxy::wireguard_unavailable().then(|| tr!("settings-wireguard-unavailable")));
+            if let Some(error) = proxy_error
+                && should_show_startup_dialog(background, has_display())
+            {
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title(tr!("settings-proxy"))
-                    .set_description(tr!("settings-proxy-invalid-marker"))
+                    .set_description(error)
                     .show();
             }
 

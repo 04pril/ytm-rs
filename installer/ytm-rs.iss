@@ -57,6 +57,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#BinDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\ytm-rs-wireguard.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\vendor\wireguard\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; DestName: "WIREGUARD-LICENSES.txt"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

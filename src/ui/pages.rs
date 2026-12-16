@@ -4829,7 +4829,7 @@ fn network(app: &mut App, ui: &mut Ui) {
                 Setting::System,
                 Setting::Off,
                 Setting::Custom(String::new()),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 Setting::WireGuard(None),
             ];
             for s in modes {
@@ -4900,7 +4900,7 @@ fn network(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(12.0);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Setting::WireGuard(_) => {
             divider(ui);
             let desc = match &app.proxy_saved {
@@ -4932,12 +4932,17 @@ fn network(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         Setting::WireGuard(_) => {
             divider(ui);
             setting_row(ui, tr!("settings-wireguard"), Some(tr!("settings-wireguard-unavailable")), |_| {});
         }
         Setting::Off => {}
+    }
+    #[cfg(windows)]
+    if proxy::wireguard_unavailable() {
+        ui.label(RichText::new(tr!("settings-wireguard-unavailable")).font(theme::regular(12.5)).color(theme::RED));
+        ui.add_space(8.0);
     }
     if let Some(e) = &app.proxy_error {
         ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));

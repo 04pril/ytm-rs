@@ -12,7 +12,7 @@
 //! Streams and the requests that resolve them must leave from the same address (a
 //! stream URL is tied to the IP that asked for it), which one setting for everything
 //! guarantees. The setting is read once at launch; a change applies after a restart.
-//! The mode lives in `<data dir>/proxy`; a WireGuard profile lives only in the Keychain.
+//! The mode lives in `<data dir>/proxy`; a WireGuard profile lives only in the OS credential store.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -55,7 +55,7 @@ impl Setting {
 /// Environment variable that hands the setting to child processes (sign-in windows).
 const CHILD_ENV: &str = "YTM_PROXY_CHILD";
 const VAULT: &str = "proxy";
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 const WIREGUARD_VAULT: &str = "wireguard";
 
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
@@ -68,15 +68,15 @@ fn blocked_proxy() -> url::Url {
 
 pub fn init(data_dir: &Path) -> bool {
     let saved = load(data_dir, || {
-        #[cfg(target_os = "macos")]
-        return crate::vault::get_keychain(WIREGUARD_VAULT, data_dir);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos"))]
+        return crate::vault::get_os_store(WIREGUARD_VAULT, data_dir);
+        #[cfg(not(any(windows, target_os = "macos")))]
         Ok(None)
     });
     let invalid = saved.is_err();
     let s = saved.unwrap_or(Setting::WireGuard(None));
     if matches!(s, Setting::WireGuard(_)) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Setting::WireGuard(Some(profile)) = &s
             && let Some(proxy) = profile.start()
         {
@@ -104,11 +104,18 @@ pub fn init_child() {
         Ok(v) if v == "off" => Setting::Off,
         Ok(v) if v == "system" => Setting::System,
         Ok(v) if v == "wireguard" || v.starts_with("wireguard ") => {
-            if let Some(p) = v.strip_prefix("wireguard ").and_then(|u| parse(u).ok())
+            let (proxy, relay) = v.split_once(' ').map_or(("", ""), |(_, payload)| {
+                payload.split_once(' ').unwrap_or((payload, ""))
+            });
+            if let Some(p) = parse(proxy).ok()
                 .filter(|u| u.scheme() == "socks5h" && u.host_str() == Some("127.0.0.1")
-                    && u.port().is_some_and(|port| port != 0) && has_login(u))
+                    && u.port().is_some_and(|port| port != 0) && !u.username().is_empty()
+                    && u.password().is_some_and(|password| !password.is_empty()))
             {
                 let _ = TUNNEL.set(p);
+                if cfg!(windows) && let Ok(port) = relay.parse::<std::num::NonZeroU16>() {
+                    let _ = RELAY.set(port.get());
+                }
             }
             Setting::WireGuard(None)
         }
@@ -125,6 +132,11 @@ pub fn active() -> &'static Setting {
 
 pub fn wireguard_active() -> bool {
     matches!(active(), Setting::WireGuard(_))
+}
+
+#[cfg(windows)]
+pub fn wireguard_unavailable() -> bool {
+    wireguard_active() && TUNNEL.get().is_none()
 }
 
 /// Whether requests go through a proxy this run: one set here, or the system's.
@@ -149,9 +161,9 @@ fn load(data_dir: &Path, saved_profile: impl FnOnce() -> anyhow::Result<Option<V
         "custom" => crate::vault::get(VAULT, data_dir).and_then(|b| String::from_utf8(b).ok()).map_or(Setting::System, Setting::Custom),
         "wireguard" => {
             let profile = saved_profile().ok().flatten();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             let profile = profile.and_then(crate::wireguard::Profile::parse);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let profile = profile.and(None);
             Setting::WireGuard(profile)
         }
@@ -168,10 +180,14 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
             crate::vault::set(VAULT, data_dir, u.trim().as_bytes())?;
             "custom"
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Setting::WireGuard(Some(profile)) => {
-            crate::vault::set_keychain(WIREGUARD_VAULT, data_dir, profile.bytes())
-                .map_err(|_| anyhow::anyhow!(crate::tr!("settings-wireguard-keychain-failed")))?;
+            crate::vault::set_os_store(WIREGUARD_VAULT, data_dir, profile.bytes())
+                .map_err(|_| anyhow::anyhow!(if cfg!(windows) {
+                    crate::tr!("settings-wireguard-credential-manager-failed")
+                } else {
+                    crate::tr!("settings-wireguard-keychain-failed")
+                }))?;
             "wireguard"
         }
         Setting::WireGuard(_) => anyhow::bail!(crate::tr!("settings-wireguard-no-profile")),
@@ -180,9 +196,9 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
     if !matches!(s, Setting::Custom(_)) {
         crate::vault::delete(VAULT, data_dir);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if !matches!(s, Setting::WireGuard(_)) {
-        crate::vault::delete_keychain(WIREGUARD_VAULT, data_dir);
+        crate::vault::delete_os_store(WIREGUARD_VAULT, data_dir);
     }
     Ok(())
 }
@@ -345,14 +361,25 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder 
 
 /// Hand the active setting to a child process (the sign-in windows). A proxy the
 /// webview can't use itself goes through the local relay instead.
-pub fn pass_to(cmd: &mut std::process::Command) -> std::io::Result<()> {
+pub fn pass_to(cmd: &mut std::process::Command, profile_dir: &Path) -> std::io::Result<()> {
     cmd.env(CHILD_ENV, child_setting(active(), RELAY.get().copied())?);
+    if cfg!(windows) && wireguard_active() {
+        // WebView2 appends override arguments after the builder's arguments.
+        cmd.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-first-run")
+            .env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
+            .env("WEBVIEW2_USER_DATA_FOLDER", profile_dir.join("wireguard"));
+    }
     Ok(())
 }
 
 fn child_setting(setting: &Setting, relay: Option<u16>) -> std::io::Result<String> {
     Ok(match (setting, relay) {
         (Setting::Off, _) => "off".to_owned(),
+        (Setting::WireGuard(_), relay) if cfg!(windows) => {
+            let p = TUNNEL.get().ok_or_else(|| std::io::Error::other(crate::tr!("settings-wireguard-unavailable")))?;
+            let port = relay.ok_or_else(|| std::io::Error::other(crate::tr!("settings-proxy-webview-failed")))?;
+            format!("wireguard {p} {port}")
+        }
         (Setting::WireGuard(_), _) => TUNNEL.get().map_or_else(|| "wireguard".to_owned(), |p| format!("wireguard {p}")),
         (_, port) if relay_proxy(setting).is_some() => {
             let port = port.ok_or_else(|| std::io::Error::other(crate::tr!("settings-proxy-webview-failed")))?;
@@ -375,6 +402,7 @@ pub fn needs_relay() -> bool {
 fn relay_proxy(setting: &Setting) -> Option<url::Url> {
     let p = match setting {
         Setting::Custom(_) => setting.resolve(),
+        Setting::WireGuard(_) if cfg!(windows) => TUNNEL.get().cloned(),
         Setting::System if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
@@ -446,11 +474,11 @@ async fn relay_one(client: &mut TcpStream, proxy: &url::Url) -> anyhow::Result<(
     Ok(())
 }
 
-/// A sign-in window's webview. WebView2 follows Windows' proxy by itself, so only a
-/// custom proxy, or none at all, needs saying. (Chromium takes no password here: an
-/// authenticated proxy asks for it in the window.) WebKitGTK goes by the desktop's
-/// proxy settings, which outside GNOME and KDE are usually none: it's told whichever
-/// proxy is in effect. `unbound`: no device-bound sessions (see `login::run`).
+/// A sign-in window's webview. WebView2 follows Windows' system proxy by itself
+/// but cannot authenticate to a SOCKS proxy, so WireGuard uses the CONNECT relay.
+/// WebKitGTK goes by the desktop's proxy settings, which outside GNOME and KDE are
+/// usually none: it's told whichever proxy is in effect. `unbound`: no device-bound
+/// sessions (see `login::run`).
 pub fn webview<'a>(
     b: wry::WebViewBuilder<'a>,
     window: &'a tao::window::Window,
@@ -470,19 +498,38 @@ pub fn webview<'a>(
         let config = unsafe { objc2::rc::Retained::from_raw(config.cast()) }.expect("missing WebKit configuration");
         return Ok(crate::login::build_in(b.with_webview_configuration(config).with_url(url), window)?);
     }
+    #[cfg(windows)]
+    if wireguard_active() {
+        use wry::WebViewBuilderExtWindows;
+        anyhow::ensure!(!wireguard_unavailable(), crate::tr!("settings-wireguard-unavailable"));
+        let port = RELAY.get().ok_or_else(|| anyhow::anyhow!(crate::tr!("settings-proxy-webview-failed")))?;
+        let args = format!(
+            "{} --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> \
+             --disable-background-networking --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+             --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\"",
+            webview_features(unbound),
+        );
+        return Ok(crate::login::build_in(b.with_additional_browser_args(args).with_url(url), window)?);
+    }
+    #[cfg(not(windows))]
     if wireguard_active() {
         anyhow::bail!(crate::tr!("settings-wireguard-unavailable"));
     }
     Ok(crate::login::build_in(platform_webview(b, unbound).with_url(url), window)?)
 }
 
+#[cfg(windows)]
+fn webview_features(unbound: bool) -> String {
+    // wry's own defaults, which these arguments replace.
+    const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() }
+}
+
 fn platform_webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder<'_> {
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
-        // wry's own defaults, which these arguments replace.
-        const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-        let features = if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() };
+        let features = webview_features(unbound);
         match (active(), active().resolve()) {
             (Setting::Off, _) => return b.with_additional_browser_args(format!("{features} --no-proxy-server")),
             (Setting::Custom(_), Some(p)) => {
@@ -900,6 +947,10 @@ mod tests {
 
     #[tokio::test]
     async fn wireguard_with_engine_down_does_not_connect_directly() {
+        assert_wireguard_does_not_connect_directly().await;
+    }
+
+    async fn assert_wireguard_does_not_connect_directly() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let client = apply_with(reqwest::Client::builder(), &Setting::WireGuard(None))
@@ -911,6 +962,52 @@ mod tests {
             direct = listener.accept() => panic!("WireGuard opened a direct connection: {:?}", direct.unwrap().1),
             result = client.get(url).send() => assert!(result.unwrap_err().is_connect()),
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the Windows ytmuwg-testpeer executable"]
+    async fn wireguard_windows_helper_routes_http_and_fails_closed() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct Peer(Child);
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let exe = std::env::var_os("YTM_TEST_WIREGUARD_PEER").expect("path to ytmuwg-testpeer");
+        let mut peer = Peer(Command::new(exe).arg("-stdio")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut output = BufReader::new(peer.0.stdout.take().unwrap());
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            let result = output.read_until(b'\n', &mut line).ok()
+                .and_then(|_| serde_json::from_slice::<String>(&line).ok());
+            let _ = send.send(result);
+        });
+        let profile = receive.recv_timeout(CONNECT).expect("test peer did not reply")
+            .and_then(|text| crate::wireguard::Profile::parse(text.into_bytes()))
+            .expect("could not inspect the test peer profile");
+        let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).join("missing.exe");
+        assert!(profile.start_with(&absent).is_none());
+        assert_wireguard_does_not_connect_directly().await;
+
+        struct StopEngine;
+        impl Drop for StopEngine {
+            fn drop(&mut self) {
+                crate::wireguard::stop();
+            }
+        }
+        let _stop_engine = StopEngine;
+        assert!(TUNNEL.set(profile.start().expect("Windows helper did not start")).is_ok());
+        let client = apply_with(reqwest::Client::builder(), &Setting::WireGuard(Some(profile)))
+            .timeout(CONNECT).build().unwrap();
+        let response = client.get("http://fixture.test/").send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.text().await.unwrap(), "through-tunnel");
     }
 
     #[cfg(target_os = "macos")]

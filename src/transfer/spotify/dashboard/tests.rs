@@ -323,12 +323,16 @@ fn a_later_page_asked_for_before_a_reload_neither_fails_nor_joins_the_reloaded_l
         // Reloaded meanwhile: its second page starts at 2 again.
         assert!(slot.list.ask(now, Fetch::Now).1);
         slot.finish(now, listing(&playlist_source(), &playlist_fixture()), false);
+        // Its own second page is asked for while the old one is still on its way.
+        let new = slot.ask_more(false).unwrap();
         let outcome = if fails { Err(anyhow::anyhow!("offline")) } else { listed(&playlist_source(), &playlist_second_page("spotify:track:0000000000000000000077"), 2) };
         slot.finish_more(old, outcome);
         let state = slot.state();
         assert_eq!(names(&state.list.unwrap().unwrap()), [(0, "First Song")], "fails: {fails}");
-        assert_eq!(state.more_failed, None, "fails: {fails}");
-        assert!(slot.ask_more(false).is_some(), "its own second page is asked for; fails: {fails}");
+        assert_eq!((state.more, state.more_failed), (true, None), "fails: {fails}");
+        slot.finish_more(new, listed(&playlist_source(), &playlist_second_page("spotify:track:0000000000000000000013"), 2));
+        let list = slot.state().list.unwrap().unwrap();
+        assert_eq!(list.tracks.last().and_then(|t| t.track.uri.as_deref()), Some("spotify:track:0000000000000000000013"), "fails: {fails}");
     }
 }
 

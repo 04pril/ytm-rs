@@ -196,5 +196,5 @@ content-country-uy = 우루과이
 content-country-ve = 베네수엘라
 content-country-vn = 베트남
 content-country-ye = 예멘
-content-country-za = 남아프리카
+content-country-za = 남아프리카 공화국
 content-country-zw = 짐바브웨

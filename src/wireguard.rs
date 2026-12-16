@@ -94,6 +94,7 @@ mod windows {
     use std::num::NonZeroU16;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -229,14 +230,16 @@ mod windows {
     }
 
     impl Tunnel {
-        pub fn start(bytes: Vec<u8>, wake: impl Fn() + Send + 'static) -> Result<Self, Status> {
+        pub fn start(bytes: impl Into<Arc<[u8]>>, wake: impl Fn() + Send + 'static) -> Result<Self, Status> {
             let path = helper_path().ok_or(Status::Unavailable)?;
             Self::start_with(bytes, path, wake)
         }
 
-        pub(crate) fn start_with(bytes: Vec<u8>, helper: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Self, Status> {
-            let profile = CString::new(bytes).map_err(|_| Status::InvalidProfile)?;
-            profile.to_str().map_err(|_| Status::InvalidProfile)?;
+        pub(crate) fn start_with(bytes: impl Into<Arc<[u8]>>, helper: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Self, Status> {
+            let profile = bytes.into();
+            if profile.contains(&0) || std::str::from_utf8(&profile).is_err() {
+                return Err(Status::InvalidProfile);
+            }
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).map_err(|_| Status::Unavailable)?;
             let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
@@ -255,7 +258,8 @@ mod windows {
                     tokio::select! {
                         _ = stopped => {}
                         _ = async {
-                            tokio::join!(serve(listener, proxy_state), supervise(&helper, &profile, &password, &state, wake));
+                            let text = std::str::from_utf8(&profile).expect("validated profile bytes");
+                            tokio::join!(serve(listener, proxy_state), supervise(&helper, text, &password, &state, wake));
                         } => {}
                     }
                 }))
@@ -375,7 +379,7 @@ mod windows {
         Some(Upstream { port: reply.port?, tls: tls.into(), #[cfg(test)] pid })
     }
 
-    async fn supervise(path: &Path, profile: &CString, password: &str, state: &watch::Sender<State>, wake: impl Fn()) {
+    async fn supervise(path: &Path, profile: &str, password: &str, state: &watch::Sender<State>, wake: impl Fn()) {
         let mut summary = None;
         let notify = |status, upstream: Option<Upstream>, summary: &Option<Summary>| {
             let previous = state.send_replace(State { status, summary: summary.clone(), upstream });
@@ -385,7 +389,7 @@ mod windows {
         };
         loop {
             let request = serde_json::json!({
-                "operation": "start", "profile": profile.to_str().unwrap(), "user": USER, "password": password,
+                "operation": "start", "profile": profile, "user": USER, "password": password,
             });
             if let Some((mut helper, reply)) = exchange(path, request).await {
                 if reply.invalid {

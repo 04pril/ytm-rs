@@ -2709,7 +2709,7 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if opengl && crate::backdrop::supported() && crate::backdrop::load(dir) != crate::backdrop::active() {
         why.push(tr!("settings-window-material-restart-desc"));
     }
-    if app.proxy_saved != *crate::proxy::active() {
+    if !app.proxy_saved.matches_active() {
         why.push(tr!("settings-proxy-restart-desc"));
     }
     why

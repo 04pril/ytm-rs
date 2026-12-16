@@ -31,6 +31,23 @@ pub enum Setting {
 }
 
 impl Setting {
+    pub fn matches_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.matches_running(active(), WINDOWS_TUNNEL.get().and_then(|w| w.profile.as_deref()))
+        }
+        #[cfg(not(windows))]
+        {
+            self == active()
+        }
+    }
+
+    #[cfg(any(windows, all(test, target_os = "macos")))]
+    fn matches_running(&self, running: &Self, running_profile: Option<&[u8]>) -> bool {
+        self == running || matches!((self, running), (Self::WireGuard(Some(profile)), Self::WireGuard(None))
+            if running_profile == Some(profile.bytes()))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Setting::System if cfg!(windows) => crate::tr!("settings-proxy-use-system"),
@@ -61,7 +78,13 @@ const WIREGUARD_VAULT: &str = "wireguard";
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
 static TUNNEL: OnceLock<url::Url> = OnceLock::new();
 #[cfg(windows)]
-static WINDOWS_TUNNEL: OnceLock<Result<crate::wireguard::Tunnel, crate::wireguard::Status>> = OnceLock::new();
+static WINDOWS_TUNNEL: OnceLock<WindowsTunnel> = OnceLock::new();
+
+#[cfg(windows)]
+struct WindowsTunnel {
+    profile: Option<std::sync::Arc<[u8]>>,
+    tunnel: Result<crate::wireguard::Tunnel, crate::wireguard::Status>,
+}
 
 /// Port zero is not a valid TCP destination, even when other local proxies are running.
 fn blocked_proxy() -> url::Url {
@@ -96,11 +119,13 @@ fn start_wireguard(profile: anyhow::Result<Option<Vec<u8>>>) -> Setting {
     #[cfg(windows)]
     {
         use crate::wireguard::Tunnel;
-        let tunnel = saved_wireguard_profile(profile).and_then(|bytes| Tunnel::start(bytes, crate::wake_ui));
+        let profile = saved_wireguard_profile(profile).map(std::sync::Arc::<[u8]>::from);
+        let tunnel = profile.as_ref().map_err(|status| *status)
+            .and_then(|bytes| Tunnel::start(bytes.clone(), crate::wake_ui));
         if let Ok(tunnel) = &tunnel {
             let _ = TUNNEL.set(tunnel.url.clone());
         }
-        let _ = WINDOWS_TUNNEL.set(tunnel);
+        let _ = WINDOWS_TUNNEL.set(WindowsTunnel { profile: profile.ok(), tunnel });
         Setting::WireGuard(None)
     }
     #[cfg(not(windows))]
@@ -174,7 +199,7 @@ pub fn wireguard_active() -> bool {
 
 #[cfg(windows)]
 pub fn wireguard_status() -> Option<crate::wireguard::Status> {
-    WINDOWS_TUNNEL.get().map(|t| match t {
+    WINDOWS_TUNNEL.get().map(|w| match &w.tunnel {
         Ok(tunnel) => tunnel.status(),
         Err(status) => *status,
     })
@@ -182,7 +207,7 @@ pub fn wireguard_status() -> Option<crate::wireguard::Status> {
 
 #[cfg(windows)]
 pub fn wireguard_summary() -> Option<crate::wireguard::Summary> {
-    WINDOWS_TUNNEL.get()?.as_ref().ok()?.summary()
+    WINDOWS_TUNNEL.get()?.tunnel.as_ref().ok()?.summary()
 }
 
 #[cfg(windows)]
@@ -873,7 +898,7 @@ fn windows_proxy() -> Option<(bool, String)> {
 /// Try a setting before saving it: one request through it to YouTube Music.
 pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
     if wireguard_active() || matches!(s, Setting::WireGuard(_)) {
-        anyhow::ensure!(s == active(), crate::tr!("settings-wireguard-test-restart"));
+        anyhow::ensure!(s.matches_active(), crate::tr!("settings-wireguard-test-restart"));
         #[cfg(windows)]
         require_windows_tunnel()?;
         #[cfg(not(windows))]
@@ -924,6 +949,27 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn imported_profile_matches_running_bytes_without_a_startup_summary() {
+        use base64::Engine;
+
+        let key = base64::engine::general_purpose::STANDARD.encode([42; 32]);
+        let text = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.5.0.2/32\nDNS = 10.5.0.1\n\
+             [Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.1:51820\n"
+        ).into_bytes();
+        let import = crate::wireguard::Profile::parse(text.clone());
+        #[cfg(windows)]
+        let import = import.await;
+        let selected = Setting::WireGuard(Some(import.expect("valid test profile")));
+        let running = Setting::WireGuard(None);
+        assert!(selected.matches_running(&running, Some(&text)), "the same profile must not require a restart");
+        assert!(!selected.matches_running(&running, None), "no profile was running");
+        let changed = std::str::from_utf8(&text).unwrap().replace("DNS = 10.5.0.1", "DNS = 10.5.0.3");
+        assert!(!selected.matches_running(&running, Some(changed.as_bytes())), "a DNS change requires a restart");
+    }
 
     #[test]
     fn a_damaged_proxy_marker_never_selects_system() {

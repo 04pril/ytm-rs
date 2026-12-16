@@ -146,21 +146,15 @@ fn main() -> eframe::Result {
     // hand it to the running instance if there is one, else open it once this one is up.
     // Before `init_logging`, which would truncate the running instance's log file.
     let launch_link = deeplink::from_args();
-    if let Some((_, msg)) = &launch_link {
-        if deeplink::forward_to_running(msg) {
-            return Ok(());
-        }
-    } else if deeplink::forward_show() {
-        return Ok(());
-    }
+    let forward = || match &launch_link {
+        Some((_, msg)) => deeplink::forward_to_running(msg),
+        None => deeplink::forward_show(),
+    };
     #[cfg(windows)]
-    if !deeplink::listen(wake_ui) {
-        // Another launch may have claimed the pipe after the first handoff attempt.
-        if let Some((_, msg)) = launch_link {
-            deeplink::forward_to_running(&msg);
-        } else {
-            deeplink::forward_show();
-        }
+    let handed_off = deeplink::handoff_before_start(forward, || deeplink::listen(wake_ui));
+    #[cfg(not(windows))]
+    let handed_off = forward();
+    if handed_off {
         return Ok(());
     }
     if let Some((link, _)) = launch_link {
